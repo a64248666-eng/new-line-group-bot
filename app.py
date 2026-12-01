@@ -378,7 +378,7 @@ def learn_from_message(conn, group, user, message, text):
 
 
 def save_adjacent_pair(conn, group, message_id, context_since):
-    row = conn.execute("""
+    rows = conn.execute("""
         SELECT q.message_id,q.body,a.body,q.author_id,a.author_id,
                EXTRACT(EPOCH FROM a.received_at-q.received_at)
         FROM learning_messages AS a
@@ -387,15 +387,15 @@ def save_adjacent_pair(conn, group, message_id, context_since):
             WHERE group_id=a.group_id AND received_at >= %s
               AND received_at >= a.received_at - INTERVAL '45 seconds'
               AND (received_at,message_id) < (a.received_at,a.message_id)
-            ORDER BY received_at DESC,message_id DESC LIMIT 1
+            ORDER BY received_at DESC,message_id DESC LIMIT 4
         ) AS q ON TRUE
         WHERE a.group_id=%s AND a.message_id=%s AND a.quoted_id IS NULL
-    """, (context_since, group, message_id)).fetchone()
-    if not row:
+        ORDER BY q.received_at DESC,q.message_id DESC
+    """, (context_since, group, message_id)).fetchall()
+    candidate = select_learning_question(rows)
+    if candidate is None:
         return
-    question_id, question, answer, question_author, answer_author, elapsed = row
-    if question_author == answer_author or not follows_message(question, answer, elapsed):
-        return
+    question_id, question = candidate
     conn.execute("""
         INSERT INTO learned_pairs
             (group_id,question_id,answer_id,question,answer,author_id,learned_at,explicit_reply)
@@ -631,18 +631,52 @@ def chat_terms(text):
     )
 
 
-def follows_message(question, answer, elapsed):
-    if QUESTION_END.search(answer):
-        return False
-    shared = chat_terms(question) & chat_terms(answer)
+QUESTION_WORDS = re.compile(r"어디|언제|몇\s*(?:시|개|명|살)|누구|무엇|어떻게|왜|(?:^|\s)뭐")
+TIME_QUESTION = re.compile(r"몇\s*시|언제")
+TIME_ANSWER = re.compile(r"\d+\s*(?:시|분|월|일)|(?:오늘|내일|모레|아침|점심|저녁|주말)(?:에|쯤|이야|$)")
+PLACE_QUESTION = re.compile(r"어디|사는\s*곳")
+PLACE_ANSWER = re.compile(r"(?:서울|부산|인천|대구|대전|광주|울산|세종|제주)|(?:에|에서)\s*(?:살|가|봐|만나|일해)")
+REACTION_ONLY = re.compile(r"[\sㅋㅎㅠㅜ.!?~…]+")
+CONTEXT_FILLER = {"있", "없", "하", "되", "가", "오", "나", "너", "말", "그냥", "지금"}
+
+
+def learning_match(question, answer, elapsed):
+    if QUESTION_END.search(answer) or REACTION_ONLY.fullmatch(answer):
+        return 0
     intent = chat_intent(normalize_chat(question))
     if intent == "greeting":
-        return chat_intent(normalize_chat(answer)) == "greeting"
+        return 3 if chat_intent(normalize_chat(answer)) == "greeting" else 0
     if intent in ("meal", "dinner", "lunch", "breakfast"):
-        return bool(shared or FOOD_ANSWER.search(answer))
-    if QUESTION_END.search(question):
-        return bool(shared or ANSWER_CUE.search(answer) or (elapsed <= 12 and len(answer) <= 24))
-    return bool(shared or (elapsed <= 15 and ANSWER_CUE.search(answer)))
+        return 3 if FOOD_ANSWER.search(answer) else 0
+    if not QUESTION_END.search(question) and not QUESTION_WORDS.search(question):
+        return 0
+    if PLACE_QUESTION.search(question) and PLACE_ANSWER.search(answer):
+        return 3
+    if TIME_QUESTION.search(question) and TIME_ANSWER.search(answer):
+        return 3
+    shared = (chat_terms(question) & chat_terms(answer)) - CONTEXT_FILLER
+    if shared:
+        return 3 if len(shared) >= 2 else 2
+    if elapsed <= 12 and not QUESTION_WORDS.search(question) and ANSWER_CUE.search(answer):
+        return 1
+    return 0
+
+
+def select_learning_question(rows):
+    best = None
+    best_score = 0
+    ambiguous = False
+    for index, (message_id, question, answer, question_author, answer_author, elapsed) in enumerate(rows):
+        if question_author == answer_author:
+            continue
+        score = learning_match(question, answer, elapsed)
+        if score == 0 or (score < 3 and index > 0):
+            continue
+        if score > best_score:
+            best, best_score, ambiguous = (message_id, question), score, False
+        elif score == best_score and normalize_chat(question) != normalize_chat(best[1]):
+            ambiguous = True
+    return None if ambiguous else best
 
 
 def match_chat(question, intent, terms, known):
