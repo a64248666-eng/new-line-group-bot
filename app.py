@@ -1,10 +1,9 @@
-import os, re, hmac, hashlib, base64, logging, secrets, time
+import os, re, hmac, hashlib, base64, logging, secrets
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from threading import Lock
 import requests, psycopg
 from flask import Flask, request, abort
-from urllib3.util import Timeout
 
 app = Flask(__name__)
 logging.basicConfig(level=logging.INFO)
@@ -14,8 +13,8 @@ TOKEN = os.getenv("LINE_CHANNEL_ACCESS_TOKEN", "")
 DB = (os.getenv("DATABASE_URL") or os.getenv("REDBOT_DATABASE_URL") or "").strip()
 app.logger.warning("Configuration check: DATABASE_URL_present=%s LINE_SECRET_present=%s LINE_TOKEN_present=%s", bool(DB), bool(os.getenv("LINE_CHANNEL_SECRET")), bool(os.getenv("LINE_CHANNEL_ACCESS_TOKEN")))
 ADMINS = {s.strip() for s in os.getenv("ADMIN_USER_IDS", "").split(",") if s.strip()}
-GEMINI_KEY = os.getenv("GEMINI_API_KEY", "")
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+SIMSIMI_KEY = os.getenv("SIMSIMI_API_KEY", "").strip()
+SIMSIMI_URL = "https://wsapi.simsimi.com/190410/talk"
 API = "https://api.line.me/v2/bot"
 _ready = False
 _lock = Lock()
@@ -259,11 +258,7 @@ def weather_forecast(question, now):
         return f"{place} 날씨 예보를 지금 조회하지 못했어. 잠시 후 다시 시도해 줘."
 
 
-_working_gemini_model = None
-_gemini_quota_pause_until = 0.0
-
-def ai(question):
-    global _working_gemini_model, _gemini_quota_pause_until
+def local_answer(question):
     now = datetime.now(KST)
     normalized = re.sub(r"\s+", "", question).rstrip("?!？!。.")
     forecast = weather_forecast(question, now)
@@ -281,122 +276,30 @@ def ai(question):
     if (any(word in normalized for word in ("지금", "현재", "한국시간"))
             and any(word in normalized for word in ("몇시", "시간", "몇분"))):
         return f"현재 한국 시간은 {now.hour:02d}시 {now.minute:02d}분이에요. 🇰🇷"
-    if not GEMINI_KEY: return "관리자에게 GEMINI_API_KEY 설정을 요청해 주세요."
-    if time.monotonic() < _gemini_quota_pause_until:
-        return "⏳ Gemini 사용량 제한으로 잠시 쉬고 있어. 몇 분 뒤 다시 질문해 줘."
-    # Ground factual lookup questions in web search; avoid unverified model recall.
-    # Search only when the user explicitly asks for current, changing facts.
-    live_markers = ("최신", "실시간", "오늘", "지금", "현재", "이번주", "이번달", "올해", "최근", "방금", "속보", "뉴스", "현직", "출처", "검색해", "찾아줘")
-    changing_topics = ("대통령", "총리", "장관", "환율", "주가", "가격", "금리", "날씨", "선거", "경기결과", "순위", "출시", "정책", "법률", "사건", "사고", "스포츠", "주식", "코인", "부동산", "통계")
-    needs_live = any(t in normalized for t in live_markers) or (
-        any(t in normalized for t in changing_topics)
-        and any(t in normalized for t in ("누구", "누가", "얼마", "몇위", "언제", "어떻게됐", "알려줘", "확인해")))
-    base = "https://generativelanguage.googleapis.com/v1beta"
-    payload = {
-        "systemInstruction": {"parts": [{"text": f"현재 기준 시간은 대한민국 서울(Asia/Seoul) {today_text} {now.hour:02d}시 {now.minute:02d}분입니다. 오늘 날짜와 현재 시간에 관한 질문에는 이 정보를 정확히 사용하세요. 한국어로 핵심만 정확하고 간결하게 답변하세요. 간단한 질문에는 1~3문장으로 답하세요. 질문의 국가·인물·날짜·단위를 정확히 구분하고, 질문이 모호하면 필요한 조건을 짧게 확인하세요. 확인되지 않은 수치·날짜·인용·출처를 만들어내지 마세요. 검색 결과가 충돌하면 최신성과 공신력을 비교하고, 확인된 사실과 불확실한 내용을 구분하세요. 검색 근거가 있는 최신 사실은 확인된 정보만 답하고, 가능하면 출처의 사이트명과 링크를 제시하세요. 실시간 검색이 필요한 최신 사실을 확인하지 못했다면 추측하지 마세요."}]},
-        "contents": [{"parts": [{"text": question[:2000]}]}],
-        "generationConfig": {"maxOutputTokens": 900}
-    }
-    if needs_live:
-        payload["tools"] = [{"google_search": {}}]
-        payload["generationConfig"].pop("thinkingConfig", None)
-    # Leave time for the LINE reply within Gunicorn's webhook timeout.
-    deadline = time.monotonic() + 15
+    return None
 
-    def gemini_timeout(max_seconds):
-        remaining = deadline - time.monotonic()
-        if remaining < 1:
-            raise requests.Timeout("Gemini response budget exhausted")
-        return Timeout(total=min(remaining, max_seconds), connect=3)
 
-    def generate(model, *, use_thinking=True):
-        # Enable modest reasoning for Gemini 2.5 Flash; leave newer models on their defaults.
-        if use_thinking and model.startswith("gemini-2.5-flash") and "lite" not in model:
-            payload["generationConfig"]["thinkingConfig"] = {"thinkingBudget": 256}
-        else:
-            payload["generationConfig"].pop("thinkingConfig", None)
-        response = None
-        for attempt in range(2):
-            timeout = gemini_timeout(12)
-            try:
-                response = requests.post(f"{base}/models/{model}:generateContent",
-                    headers={"x-goog-api-key": GEMINI_KEY}, json=payload, timeout=timeout)
-            except requests.RequestException:
-                if attempt or deadline - time.monotonic() < 2:
-                    raise
-            else:
-                if response.status_code not in (500, 502, 503, 504):
-                    return response
-                if deadline - time.monotonic() < 2:
-                    return response
-            if not attempt:
-                time.sleep(0.5)
-        return response
+def simsimi_answer(question):
+    if not SIMSIMI_KEY:
+        return "심심이 연결을 준비 중이야."
     try:
-        model = _working_gemini_model or GEMINI_MODEL
-        r = generate(model)
-        if r.status_code == 400 and "thinking" in r.text.lower():
-            r = generate(model, use_thinking=False)
-        if r.status_code == 404:
-            listing = requests.get(f"{base}/models", headers={"x-goog-api-key": GEMINI_KEY}, timeout=gemini_timeout(4))
-            if listing.ok:
-                models = [m.get("name", "").removeprefix("models/") for m in listing.json().get("models", [])
-                          if "generateContent" in m.get("supportedGenerationMethods", [])]
-                flash = [m for m in models if "flash" in m.lower() and "image" not in m.lower()
-                         and "tts" not in m.lower() and "live" not in m.lower()]
-                alternatives = flash or models
-                alternatives.sort(key=lambda m: ("preview" in m.lower(), "lite" in m.lower(), m))
-                for candidate in alternatives[:12]:
-                    if candidate == model: continue
-                    r = generate(candidate)
-                    if r.status_code == 400 and "thinking" in r.text.lower():
-                        r = generate(candidate, use_thinking=False)
-                    if r.status_code != 404:
-                        model = candidate
-                        break
-            else:
-                app.logger.warning("Gemini model listing status %s", listing.status_code)
-        if r.status_code == 429:
-            _gemini_quota_pause_until = time.monotonic() + 180
-            app.logger.warning("Gemini quota exceeded (429)")
-            return "⏳ Gemini API 요청 한도에 도달했어. 잠시 후 다시 시도해 줘. 반복되면 API 사용량·할당량을 확인해야 해."
-        if r.status_code in (500, 502, 503, 504):
-            app.logger.warning("Gemini temporarily unavailable: %s", r.status_code)
-            return "⏳ Gemini 서버가 잠시 불안정해. 자동 재시도했지만 실패했어. 잠시 후 다시 질문해 줘."
-        if r.status_code == 404:
-            app.logger.warning("Gemini model unavailable (404)")
-            return "⚙️ Gemini 모델을 찾지 못했어. 관리자가 GEMINI_MODEL 설정과 API 키의 모델 접근 권한을 확인해야 해."
-        if not r.ok:
-            app.logger.warning("Gemini request failed: %s", r.status_code)
-            return "AI 연결 오류가 발생했어. 잠시 후 다시 시도해 줘."
-        if needs_live:
-            candidates = r.json().get("candidates", [])
-            metadata = candidates[0].get("groundingMetadata", {}) if candidates else {}
-            if not metadata.get("groundingChunks"):
-                return "최신 정보를 확인할 근거가 부족해요. 정확하지 않은 답변 대신 확인이 필요하다고 알려드릴게요."
-        _working_gemini_model = model
-        parts = r.json().get("candidates", [{}])[0].get("content", {}).get("parts", [])
-        answer = "".join(p.get("text", "") for p in parts).strip() or "AI 답변이 비어 있어요."
-        if needs_live:
-            metadata = r.json().get("candidates", [{}])[0].get("groundingMetadata", {})
-            sources = []
-            for chunk in metadata.get("groundingChunks", []):
-                web = chunk.get("web") or {}
-                uri = web.get("uri", "")
-                title = web.get("title", "출처")
-                if uri.startswith("https://") and uri not in [u for _, u in sources]:
-                    sources.append((title[:55], uri))
-                if len(sources) >= 2:
-                    break
-            if sources:
-                answer += "\n\n🔎 확인한 출처:\n" + "\n".join(f"• {title}: {uri}" for title, uri in sources)
-        return answer[:4800]
-    except requests.Timeout:
-        app.logger.warning("Gemini response timed out")
-        return "⏳ AI 응답이 늦어지고 있어. 잠시 후 다시 질문해 줘."
-    except (requests.RequestException, ValueError, IndexError, KeyError) as exc:
-        app.logger.warning("Gemini response failed: %s", type(exc).__name__)
-        return "AI 연결에 문제가 있어요."
+        response = requests.post(
+            SIMSIMI_URL,
+            headers={"x-api-key": SIMSIMI_KEY},
+            json={"utext": question, "lang": "ko", "atext_bad_prob_max": 0.3},
+            timeout=(3, 5),
+        )
+        if response.status_code == 429:
+            return "심심이 사용 한도에 도달했어."
+        response.raise_for_status()
+        data = response.json()
+    except (requests.RequestException, ValueError) as error:
+        app.logger.warning("SimSimi request failed (%s)", type(error).__name__)
+        return "지금은 심심이랑 연결이 안 돼."
+    answer = data.get("atext") if isinstance(data, dict) else None
+    if isinstance(answer, str) and answer.strip():
+        return answer.strip()[:2500]
+    return "음, 그 말엔 뭐라고 답할지 모르겠어."
 
 
 def daily_fortune(group, user, day):
@@ -531,8 +434,11 @@ def handle(event):
 🔮 운세
 *오늘운세 / *행운숫자
 
-🤖 AI·날씨
-!질문내용 (예: !내일 서울 날씨)
+💬 심심이와 대화
+레드봇아 오늘 뭐 해?
+
+🌤️ 날씨·날짜·시간
+!내일 서울 날씨 / !오늘 날짜 / !지금 몇 시
 
 📖 *도움말 / *명령어""")
         return
@@ -725,8 +631,14 @@ def handle(event):
         reply(token, f"{category} 명단 {len(targets)}명 {'등록' if action == '추가' else '삭제'} 처리했어요.")
         return
     if text.startswith("!"):
-        question = text[1:].strip()
-        reply(token, ai(question) if question else "사용법: !오늘 저녁 메뉴 추천해줘")
+        answer = local_answer(text[1:].strip())
+        if answer is not None:
+            reply(token, answer)
+        return
+    call = re.fullmatch(r"(?:레드봇(?:아|야)?|심심이(?:야)?)(?:[\s,，:]+(.*)|[?!！])?", text, re.DOTALL)
+    if call:
+        question = (call.group(1) or "").strip()
+        reply(token, simsimi_answer(question or "안녕"))
 
 @app.before_request
 def ensure_db():
