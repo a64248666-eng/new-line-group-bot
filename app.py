@@ -800,6 +800,22 @@ def weekly_member_counts(group, target, day):
         lines.append("※ 월별 초기화로 이전 달 기록은 조회되지 않을 수 있습니다.")
     return "\n".join(lines)
 
+def answer_question(token, group, user, question):
+    app.logger.info("Red Bot chat question received")
+    if not question:
+        answer = "사용법은 !저녁 뭐 먹을까?처럼 물어보면 돼."
+    else:
+        try:
+            answer = local_answer(question)
+            if answer is None:
+                answer = learned_reply(group, user, question)
+        except Exception:
+            app.logger.exception("Red Bot chat answer failed")
+            answer = small_talk_reply(question)
+    reply(token, answer)
+    app.logger.info("Red Bot chat reply accepted by LINE")
+
+
 def handle(event):
     source = event.get("source") or {}
     group, user = source.get("groupId"), source.get("userId")
@@ -822,6 +838,8 @@ def handle(event):
     eid = event.get("webhookEventId") or message.get("id")
     if not token or not eid: return
     text = message.get("text", "").strip()
+    if text.startswith("！"):
+        text = "!" + text[1:]
     day = datetime.now(KST).strftime("%Y-%m-%d")
     name = profile(group, user)
     with db() as conn:
@@ -833,6 +851,9 @@ def handle(event):
         conn.execute("""INSERT INTO message_events(event_id,group_id,user_id,display_name,message_date,message_hour)
             VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""", (eid,group,user,name,day,datetime.now(KST).hour))
         learn_from_message(conn, group, user, message, text)
+    if text.startswith("!"):
+        answer_question(token, group, user, text[1:].strip())
+        return
     with db() as conn:
         is_admin = user in ADMINS or conn.execute(
             "SELECT 1 FROM group_admins WHERE group_id=%s AND user_id=%s", (group,user)
@@ -1117,16 +1138,6 @@ def handle(event):
                     conn.execute("DELETE FROM mention_members WHERE group_id=%s AND category=%s AND user_id=%s", (group,category,target))
         reply(token, f"{category} 명단 {len(targets)}명 {'등록' if action == '추가' else '삭제'} 처리했어요.")
         return
-    if text.startswith("!"):
-        question = text[1:].strip()
-        if not question:
-            reply(token, "사용법은 !저녁 뭐 먹을까?처럼 물어보면 돼.")
-            return
-        answer = local_answer(question)
-        if answer is None:
-            answer = learned_reply(group, user, question)
-        reply(token, answer)
-
 
 @app.before_request
 def ensure_db():
