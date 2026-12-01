@@ -441,7 +441,7 @@ def handle(event):
         is_admin = user in ADMINS or conn.execute(
             "SELECT 1 FROM group_admins WHERE group_id=%s AND user_id=%s", (group,user)
         ).fetchone() is not None
-    if text in ("/관리자목록", "*관리자목록"):
+    if text == "/관리자목록":
         if not is_admin:
             reply(token, "⛔ 관리자 목록은 등록된 관리자만 확인할 수 있어.")
             return
