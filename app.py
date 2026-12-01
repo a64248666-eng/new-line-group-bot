@@ -274,7 +274,7 @@ def local_answer(question):
     weekdays = "월화수목금토일"
     today_text = f"{now.year}년 {now.month}월 {now.day}일 {weekdays[now.weekday()]}요일"
     # Answer current-date questions from the server clock, not the model's training data.
-    date_words = ("날짜", "몇월", "몇일", "며칠", "무슨요일", "몇요일", "오늘이", "오늘은")
+    date_words = ("날짜", "몇월", "몇일", "며칠", "무슨요일", "몇요일")
     date_context = ("오늘", "지금", "현재", "금일", "오늘날짜")
     if (any(word in normalized for word in date_context)
             and any(word in normalized for word in date_words)
@@ -525,7 +525,7 @@ def handle(event):
 *오늘운세 / *행운숫자
 
 💬 레드봇과 대화
-레드봇아 오늘 뭐 해?
+!오늘 뭐 먹을까?
 /학습켜기 /학습끄기 /학습삭제 답변 (관리자만)
 
 🌤️ 날씨·날짜·시간
@@ -722,13 +722,15 @@ def handle(event):
         reply(token, f"{category} 명단 {len(targets)}명 {'등록' if action == '추가' else '삭제'} 처리했어요.")
         return
     if text.startswith("!"):
-        answer = local_answer(text[1:].strip())
-        if answer is not None:
-            reply(token, answer)
-        return
-    call = CHAT_CALL.fullmatch(text)
-    if call:
-        reply(token, learned_reply(group, (call.group(1) or "").strip() or "안녕"))
+        question = text[1:].strip()
+        if not question:
+            reply(token, "사용법은 !저녁 뭐 먹을까?처럼 물어보면 돼.")
+            return
+        answer = local_answer(question)
+        if answer is None:
+            answer = learned_reply(group, question)
+        reply(token, answer)
+
 
 @app.before_request
 def ensure_db():
