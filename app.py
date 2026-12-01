@@ -45,6 +45,9 @@ def initialize():
             question TEXT NOT NULL, answer TEXT NOT NULL, author_id TEXT NOT NULL,
             learned_at TIMESTAMPTZ NOT NULL,
             PRIMARY KEY (group_id, answer_id))""")
+        conn.execute("ALTER TABLE learned_pairs ADD COLUMN IF NOT EXISTS explicit_reply BOOLEAN NOT NULL DEFAULT TRUE")
+        conn.execute("ALTER TABLE learning_rooms ADD COLUMN IF NOT EXISTS context_since TIMESTAMPTZ NOT NULL DEFAULT NOW()")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_learning_context ON learning_messages(group_id,received_at DESC,message_id DESC)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_learned_pairs_question ON learned_pairs(group_id,question_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_learning_quoted ON learning_messages(group_id,quoted_id)")
         conn.execute("CREATE TABLE IF NOT EXISTS learning_migrations (name TEXT PRIMARY KEY)")
@@ -341,15 +344,37 @@ def learn_from_message(conn, group, user, message, text):
     if not message.get("id") or not learnable(text) or (message.get("mention") or {}).get("mentionees"):
         return
     room = conn.execute(
-        "SELECT enabled FROM learning_rooms WHERE group_id=%s FOR UPDATE", (group,)
+        "SELECT enabled,context_since FROM learning_rooms WHERE group_id=%s FOR UPDATE", (group,)
     ).fetchone()
     if not room or not room[0]:
         return
     conn.execute("""
-        INSERT INTO learning_messages (group_id,message_id,author_id,body,quoted_id)
-        VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING
+        INSERT INTO learning_messages (group_id,message_id,author_id,body,quoted_id,received_at)
+        VALUES (%s,%s,%s,%s,%s,clock_timestamp()) ON CONFLICT DO NOTHING
     """, (group, message["id"], user, text, message.get("quotedMessageId")))
     save_learned_pairs(conn, group, message["id"])
+    if not message.get("quotedMessageId"):
+        save_adjacent_pair(conn, group, message["id"], room[1])
+
+
+def save_adjacent_pair(conn, group, message_id, context_since):
+    conn.execute("""
+        INSERT INTO learned_pairs
+            (group_id,question_id,answer_id,question,answer,author_id,learned_at,explicit_reply)
+        SELECT a.group_id,q.message_id,a.message_id,q.body,a.body,a.author_id,a.received_at,FALSE
+        FROM learning_messages AS a
+        JOIN LATERAL (
+            SELECT message_id,body FROM learning_messages
+            WHERE group_id=a.group_id AND author_id<>a.author_id
+              AND received_at >= %s
+              AND received_at >= a.received_at - INTERVAL '45 seconds'
+              AND (received_at,message_id) < (a.received_at,a.message_id)
+            ORDER BY received_at DESC,message_id DESC
+            LIMIT 1
+        ) AS q ON TRUE
+        WHERE a.group_id=%s AND a.message_id=%s AND a.quoted_id IS NULL
+        ON CONFLICT DO NOTHING
+    """, (context_since, group, message_id))
 
 
 def normalize_chat(text):
@@ -361,15 +386,16 @@ def choose_reply(text, rows):
     if not question:
         return None
     matches = {}
-    for known, answer, author in rows:
+    for known, answer, author, explicit in rows:
         candidate = normalize_chat(known)
         score = 1.0 if question == candidate else 0.0
         if not score and min(len(question), len(candidate)) >= 5:
             score = SequenceMatcher(None, question, candidate, autojunk=False).ratio()
         if score >= 0.68:
+            weighted_score = score + (0.08 if explicit else 0.0)
             best, authors = matches.get(answer, (0.0, set()))
             authors.add(author)
-            matches[answer] = (max(best, score), authors)
+            matches[answer] = (max(best, weighted_score), authors)
     return max(matches, key=lambda answer: (matches[answer][0], len(matches[answer][1])), default=None)
 
 
@@ -380,7 +406,7 @@ def learned_reply(group, text):
             return "이 방의 대화 학습이 꺼져 있어. 관리자가 /학습켜기로 시작할 수 있어."
         with conn.cursor(name="room_learned_answers") as cursor:
             cursor.execute("""
-                SELECT question,answer,author_id FROM learned_pairs
+                SELECT question,answer,author_id,explicit_reply FROM learned_pairs
                 WHERE group_id=%s ORDER BY learned_at DESC,answer_id
             """, (group,))
             answer = choose_reply(text[:160], cursor)
@@ -393,12 +419,15 @@ def learning_command(token, group, command, answer):
             enabled = command == "켜기"
             conn.execute("""
                 INSERT INTO learning_rooms (group_id,enabled) VALUES (%s,%s)
-                ON CONFLICT (group_id) DO UPDATE SET enabled=EXCLUDED.enabled
+                ON CONFLICT (group_id) DO UPDATE SET
+                    enabled=EXCLUDED.enabled,
+                    context_since=CASE WHEN learning_rooms.enabled IS DISTINCT FROM EXCLUDED.enabled
+                                      THEN NOW() ELSE learning_rooms.context_since END
             """, (group, enabled))
             if enabled:
                 result = (
                     "이 방의 자동 학습을 켰어. 일반 텍스트는 약 30일간 보관하고, "
-                    "LINE 답장에서 배운 질문과 답은 계속 기억해. /학습끄기로 끌 수 있어."
+                    "가까운 일반 대화와 LINE 답장에서 배운 질문과 답은 계속 기억해. /학습끄기로 끌 수 있어."
                 )
             else:
                 result = "이 방의 자동 학습과 학습 답변을 껐어."
