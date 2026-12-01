@@ -1,10 +1,10 @@
-import os, re, hmac, hashlib, base64, logging, secrets, time
+import os, re, hmac, hashlib, base64, logging, secrets
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from threading import Lock
 import requests, psycopg
 from flask import Flask, request, abort
-from urllib3.util import Timeout
+from difflib import SequenceMatcher
 
 app = Flask(__name__)
 logging.basicConfig(level=logging.INFO)
@@ -14,8 +14,6 @@ TOKEN = os.getenv("LINE_CHANNEL_ACCESS_TOKEN", "")
 DB = (os.getenv("DATABASE_URL") or os.getenv("REDBOT_DATABASE_URL") or "").strip()
 app.logger.warning("Configuration check: DATABASE_URL_present=%s LINE_SECRET_present=%s LINE_TOKEN_present=%s", bool(DB), bool(os.getenv("LINE_CHANNEL_SECRET")), bool(os.getenv("LINE_CHANNEL_ACCESS_TOKEN")))
 ADMINS = {s.strip() for s in os.getenv("ADMIN_USER_IDS", "").split(",") if s.strip()}
-GEMINI_KEY = os.getenv("GEMINI_API_KEY", "")
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 API = "https://api.line.me/v2/bot"
 _ready = False
 _lock = Lock()
@@ -35,6 +33,14 @@ def initialize():
         conn.execute("CREATE TABLE IF NOT EXISTS processed_events (event_id TEXT PRIMARY KEY,created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())")
         conn.execute("CREATE TABLE IF NOT EXISTS region_members (group_id TEXT NOT NULL, region TEXT NOT NULL, member_name TEXT NOT NULL, PRIMARY KEY(group_id,region,member_name))")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_region_members_group_region ON region_members(group_id,region)")
+        conn.execute("""CREATE TABLE IF NOT EXISTS learning_rooms (
+            group_id TEXT PRIMARY KEY, enabled BOOLEAN NOT NULL)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS learning_messages (
+            group_id TEXT NOT NULL, message_id TEXT NOT NULL, author_id TEXT NOT NULL,
+            body TEXT NOT NULL, quoted_id TEXT, received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (group_id, message_id))""")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_learning_received ON learning_messages(received_at)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_learning_replies ON learning_messages(group_id,received_at DESC) WHERE quoted_id IS NOT NULL")
 
 
 def headers():
@@ -259,11 +265,7 @@ def weather_forecast(question, now):
         return f"{place} 날씨 예보를 지금 조회하지 못했어. 잠시 후 다시 시도해 줘."
 
 
-_working_gemini_model = None
-_gemini_quota_pause_until = 0.0
-
-def ai(question):
-    global _working_gemini_model, _gemini_quota_pause_until
+def local_answer(question):
     now = datetime.now(KST)
     normalized = re.sub(r"\s+", "", question).rstrip("?!？!。.")
     forecast = weather_forecast(question, now)
@@ -281,122 +283,100 @@ def ai(question):
     if (any(word in normalized for word in ("지금", "현재", "한국시간"))
             and any(word in normalized for word in ("몇시", "시간", "몇분"))):
         return f"현재 한국 시간은 {now.hour:02d}시 {now.minute:02d}분이에요. 🇰🇷"
-    if not GEMINI_KEY: return "관리자에게 GEMINI_API_KEY 설정을 요청해 주세요."
-    if time.monotonic() < _gemini_quota_pause_until:
-        return "⏳ Gemini 사용량 제한으로 잠시 쉬고 있어. 몇 분 뒤 다시 질문해 줘."
-    # Ground factual lookup questions in web search; avoid unverified model recall.
-    # Search only when the user explicitly asks for current, changing facts.
-    live_markers = ("최신", "실시간", "오늘", "지금", "현재", "이번주", "이번달", "올해", "최근", "방금", "속보", "뉴스", "현직", "출처", "검색해", "찾아줘")
-    changing_topics = ("대통령", "총리", "장관", "환율", "주가", "가격", "금리", "날씨", "선거", "경기결과", "순위", "출시", "정책", "법률", "사건", "사고", "스포츠", "주식", "코인", "부동산", "통계")
-    needs_live = any(t in normalized for t in live_markers) or (
-        any(t in normalized for t in changing_topics)
-        and any(t in normalized for t in ("누구", "누가", "얼마", "몇위", "언제", "어떻게됐", "알려줘", "확인해")))
-    base = "https://generativelanguage.googleapis.com/v1beta"
-    payload = {
-        "systemInstruction": {"parts": [{"text": f"현재 기준 시간은 대한민국 서울(Asia/Seoul) {today_text} {now.hour:02d}시 {now.minute:02d}분입니다. 오늘 날짜와 현재 시간에 관한 질문에는 이 정보를 정확히 사용하세요. 한국어로 핵심만 정확하고 간결하게 답변하세요. 간단한 질문에는 1~3문장으로 답하세요. 질문의 국가·인물·날짜·단위를 정확히 구분하고, 질문이 모호하면 필요한 조건을 짧게 확인하세요. 확인되지 않은 수치·날짜·인용·출처를 만들어내지 마세요. 검색 결과가 충돌하면 최신성과 공신력을 비교하고, 확인된 사실과 불확실한 내용을 구분하세요. 검색 근거가 있는 최신 사실은 확인된 정보만 답하고, 가능하면 출처의 사이트명과 링크를 제시하세요. 실시간 검색이 필요한 최신 사실을 확인하지 못했다면 추측하지 마세요."}]},
-        "contents": [{"parts": [{"text": question[:2000]}]}],
-        "generationConfig": {"maxOutputTokens": 900}
-    }
-    if needs_live:
-        payload["tools"] = [{"google_search": {}}]
-        payload["generationConfig"].pop("thinkingConfig", None)
-    # Leave time for the LINE reply within Gunicorn's webhook timeout.
-    deadline = time.monotonic() + 15
+    return None
 
-    def gemini_timeout(max_seconds):
-        remaining = deadline - time.monotonic()
-        if remaining < 1:
-            raise requests.Timeout("Gemini response budget exhausted")
-        return Timeout(total=min(remaining, max_seconds), connect=3)
 
-    def generate(model, *, use_thinking=True):
-        # Enable modest reasoning for Gemini 2.5 Flash; leave newer models on their defaults.
-        if use_thinking and model.startswith("gemini-2.5-flash") and "lite" not in model:
-            payload["generationConfig"]["thinkingConfig"] = {"thinkingBudget": 256}
+CHAT_CALL = re.compile(r"(?:레드봇(?:아|야)?)(?:[\s,，:]+(.*)|[?!！])?", re.DOTALL)
+PRIVATE_TEXT = re.compile(
+    r"\d[\d\s().+-]{5,}\d|@|https?://|www\.|[a-z0-9-]+\.(?:com|net|org|kr|io)\b"
+    r"|전화번호|계좌|비밀번호|주민번호|주소",
+    re.IGNORECASE,
+)
+
+
+def learnable(text):
+    return (
+        2 <= len(text) <= 160
+        and not text.startswith(("/", "*", "!"))
+        and CHAT_CALL.fullmatch(text) is None
+        and PRIVATE_TEXT.search(text) is None
+        and bool(re.search(r"[가-힣A-Za-z]", text))
+    )
+
+
+def learn_from_message(conn, group, user, message, text):
+    if not message.get("id") or not learnable(text) or (message.get("mention") or {}).get("mentionees"):
+        return
+    conn.execute("""
+        INSERT INTO learning_messages (group_id,message_id,author_id,body,quoted_id)
+        SELECT group_id,%s,%s,%s,%s FROM learning_rooms
+        WHERE group_id=%s AND enabled FOR SHARE
+        ON CONFLICT DO NOTHING
+    """, (message["id"], user, text, message.get("quotedMessageId"), group))
+
+
+def normalize_chat(text):
+    return "".join(re.findall(r"[가-힣a-z0-9]+", text.casefold()))
+
+
+def choose_reply(text, rows):
+    question = normalize_chat(text)
+    if not question:
+        return None
+    matches = {}
+    for known, answer, author in rows:
+        candidate = normalize_chat(known)
+        score = 1.0 if question == candidate else 0.0
+        if not score and min(len(question), len(candidate)) >= 5:
+            score = SequenceMatcher(None, question, candidate, autojunk=False).ratio()
+        if score >= 0.68:
+            best, authors = matches.get(answer, (0.0, set()))
+            authors.add(author)
+            matches[answer] = (max(best, score), authors)
+    return max(matches, key=lambda answer: (matches[answer][0], len(matches[answer][1])), default=None)
+
+
+def learned_reply(group, text):
+    with db() as conn:
+        room = conn.execute("SELECT enabled FROM learning_rooms WHERE group_id=%s", (group,)).fetchone()
+        if not room or not room[0]:
+            return "이 방의 대화 학습이 꺼져 있어. 관리자가 /학습켜기로 시작할 수 있어."
+        rows = conn.execute("""
+            SELECT q.body,a.body,a.author_id FROM learning_messages AS a
+            JOIN learning_messages AS q
+              ON q.group_id=a.group_id AND q.message_id=a.quoted_id
+            WHERE a.group_id=%s AND a.quoted_id IS NOT NULL AND a.author_id<>q.author_id
+              AND a.received_at > NOW() - INTERVAL '30 days'
+              AND q.received_at > NOW() - INTERVAL '30 days'
+            ORDER BY a.received_at DESC LIMIT 1000
+        """, (group,)).fetchall()
+    return choose_reply(text[:160], rows) or "아직 그 말에는 어떻게 답할지 모르겠어 ㅋㅋ"
+
+
+def learning_command(token, group, command, answer):
+    with db() as conn:
+        if command in ("켜기", "끄기"):
+            enabled = command == "켜기"
+            conn.execute("""
+                INSERT INTO learning_rooms (group_id,enabled) VALUES (%s,%s)
+                ON CONFLICT (group_id) DO UPDATE SET enabled=EXCLUDED.enabled
+            """, (group, enabled))
+            if enabled:
+                result = (
+                    "이 방의 자동 학습을 켰어. 지금부터 일반 텍스트를 약 30일간 보관하고 "
+                    "LINE 답장으로 이어진 대화에서 답변을 배워. /학습끄기로 끌 수 있어."
+                )
+            else:
+                result = "이 방의 자동 학습과 학습 답변을 껐어."
+        elif not answer:
+            result = "사용법 /학습삭제 지울 답변 전체"
         else:
-            payload["generationConfig"].pop("thinkingConfig", None)
-        response = None
-        for attempt in range(2):
-            timeout = gemini_timeout(12)
-            try:
-                response = requests.post(f"{base}/models/{model}:generateContent",
-                    headers={"x-goog-api-key": GEMINI_KEY}, json=payload, timeout=timeout)
-            except requests.RequestException:
-                if attempt or deadline - time.monotonic() < 2:
-                    raise
-            else:
-                if response.status_code not in (500, 502, 503, 504):
-                    return response
-                if deadline - time.monotonic() < 2:
-                    return response
-            if not attempt:
-                time.sleep(0.5)
-        return response
-    try:
-        model = _working_gemini_model or GEMINI_MODEL
-        r = generate(model)
-        if r.status_code == 400 and "thinking" in r.text.lower():
-            r = generate(model, use_thinking=False)
-        if r.status_code == 404:
-            listing = requests.get(f"{base}/models", headers={"x-goog-api-key": GEMINI_KEY}, timeout=gemini_timeout(4))
-            if listing.ok:
-                models = [m.get("name", "").removeprefix("models/") for m in listing.json().get("models", [])
-                          if "generateContent" in m.get("supportedGenerationMethods", [])]
-                flash = [m for m in models if "flash" in m.lower() and "image" not in m.lower()
-                         and "tts" not in m.lower() and "live" not in m.lower()]
-                alternatives = flash or models
-                alternatives.sort(key=lambda m: ("preview" in m.lower(), "lite" in m.lower(), m))
-                for candidate in alternatives[:12]:
-                    if candidate == model: continue
-                    r = generate(candidate)
-                    if r.status_code == 400 and "thinking" in r.text.lower():
-                        r = generate(candidate, use_thinking=False)
-                    if r.status_code != 404:
-                        model = candidate
-                        break
-            else:
-                app.logger.warning("Gemini model listing status %s", listing.status_code)
-        if r.status_code == 429:
-            _gemini_quota_pause_until = time.monotonic() + 180
-            app.logger.warning("Gemini quota exceeded (429)")
-            return "⏳ Gemini API 요청 한도에 도달했어. 잠시 후 다시 시도해 줘. 반복되면 API 사용량·할당량을 확인해야 해."
-        if r.status_code in (500, 502, 503, 504):
-            app.logger.warning("Gemini temporarily unavailable: %s", r.status_code)
-            return "⏳ Gemini 서버가 잠시 불안정해. 자동 재시도했지만 실패했어. 잠시 후 다시 질문해 줘."
-        if r.status_code == 404:
-            app.logger.warning("Gemini model unavailable (404)")
-            return "⚙️ Gemini 모델을 찾지 못했어. 관리자가 GEMINI_MODEL 설정과 API 키의 모델 접근 권한을 확인해야 해."
-        if not r.ok:
-            app.logger.warning("Gemini request failed: %s", r.status_code)
-            return "AI 연결 오류가 발생했어. 잠시 후 다시 시도해 줘."
-        if needs_live:
-            candidates = r.json().get("candidates", [])
-            metadata = candidates[0].get("groundingMetadata", {}) if candidates else {}
-            if not metadata.get("groundingChunks"):
-                return "최신 정보를 확인할 근거가 부족해요. 정확하지 않은 답변 대신 확인이 필요하다고 알려드릴게요."
-        _working_gemini_model = model
-        parts = r.json().get("candidates", [{}])[0].get("content", {}).get("parts", [])
-        answer = "".join(p.get("text", "") for p in parts).strip() or "AI 답변이 비어 있어요."
-        if needs_live:
-            metadata = r.json().get("candidates", [{}])[0].get("groundingMetadata", {})
-            sources = []
-            for chunk in metadata.get("groundingChunks", []):
-                web = chunk.get("web") or {}
-                uri = web.get("uri", "")
-                title = web.get("title", "출처")
-                if uri.startswith("https://") and uri not in [u for _, u in sources]:
-                    sources.append((title[:55], uri))
-                if len(sources) >= 2:
-                    break
-            if sources:
-                answer += "\n\n🔎 확인한 출처:\n" + "\n".join(f"• {title}: {uri}" for title, uri in sources)
-        return answer[:4800]
-    except requests.Timeout:
-        app.logger.warning("Gemini response timed out")
-        return "⏳ AI 응답이 늦어지고 있어. 잠시 후 다시 질문해 줘."
-    except (requests.RequestException, ValueError, IndexError, KeyError) as exc:
-        app.logger.warning("Gemini response failed: %s", type(exc).__name__)
-        return "AI 연결에 문제가 있어요."
+            deleted = conn.execute(
+                "DELETE FROM learning_messages WHERE group_id=%s AND body=%s",
+                (group, answer.strip()),
+            ).rowcount
+            result = f"일치하는 학습 메시지 {deleted}개를 지웠어."
+    reply(token, result)
 
 
 def daily_fortune(group, user, day):
@@ -436,6 +416,11 @@ def handle(event):
     source = event.get("source") or {}
     group, user = source.get("groupId"), source.get("userId")
     message = event.get("message") or {}
+    if event.get("type") == "unsend" and group:
+        with db() as conn:
+            conn.execute("DELETE FROM learning_messages WHERE group_id=%s AND message_id=%s",
+                         (group, (event.get("unsend") or {}).get("messageId")))
+        return
     if event.get("type") != "message" or message.get("type") != "text" or not group or not user: return
     token = event.get("replyToken")
     eid = event.get("webhookEventId") or message.get("id")
@@ -451,10 +436,18 @@ def handle(event):
             WHERE EXCLUDED.display_name NOT IN (LEFT(EXCLUDED.user_id,12),EXCLUDED.user_id,'')""", (group,user,name))
         conn.execute("""INSERT INTO message_events(event_id,group_id,user_id,display_name,message_date,message_hour)
             VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""", (eid,group,user,name,day,datetime.now(KST).hour))
+        learn_from_message(conn, group, user, message, text)
     with db() as conn:
         is_admin = user in ADMINS or conn.execute(
             "SELECT 1 FROM group_admins WHERE group_id=%s AND user_id=%s", (group,user)
         ).fetchone() is not None
+    study = re.fullmatch(r"/학습(켜기|끄기|삭제)(?:\s+(.*))?", text, re.DOTALL)
+    if study:
+        if is_admin:
+            learning_command(token, group, *study.groups())
+        else:
+            reply(token, "학습 설정은 등록된 관리자만 바꿀 수 있어.")
+        return
     if text == "/관리자목록":
         if not is_admin:
             reply(token, "⛔ 관리자 목록은 등록된 관리자만 확인할 수 있어.")
@@ -531,8 +524,12 @@ def handle(event):
 🔮 운세
 *오늘운세 / *행운숫자
 
-🤖 AI·날씨
-!질문내용 (예: !내일 서울 날씨)
+💬 레드봇과 대화
+레드봇아 오늘 뭐 해?
+/학습켜기 /학습끄기 /학습삭제 답변 (관리자만)
+
+🌤️ 날씨·날짜·시간
+!내일 서울 날씨 / !오늘 날짜 / !지금 몇 시
 
 📖 *도움말 / *명령어""")
         return
@@ -725,8 +722,13 @@ def handle(event):
         reply(token, f"{category} 명단 {len(targets)}명 {'등록' if action == '추가' else '삭제'} 처리했어요.")
         return
     if text.startswith("!"):
-        question = text[1:].strip()
-        reply(token, ai(question) if question else "사용법: !오늘 저녁 메뉴 추천해줘")
+        answer = local_answer(text[1:].strip())
+        if answer is not None:
+            reply(token, answer)
+        return
+    call = CHAT_CALL.fullmatch(text)
+    if call:
+        reply(token, learned_reply(group, (call.group(1) or "").strip() or "안녕"))
 
 @app.before_request
 def ensure_db():
@@ -758,6 +760,20 @@ def reset_monthly_chat_history():
                 conn.execute("DELETE FROM message_events WHERE message_date < %s", (month + "-01",))
         _cleanup_month = month
 
+_learning_cleanup_day = None
+
+
+def clean_expired_learning():
+    global _learning_cleanup_day
+    day = datetime.now(KST).date()
+    if _learning_cleanup_day != day:
+        with _cleanup_lock:
+            if _learning_cleanup_day != day:
+                with db() as conn:
+                    conn.execute("DELETE FROM learning_messages WHERE received_at <= NOW() - INTERVAL '30 days'")
+                _learning_cleanup_day = day
+
+
 @app.get("/")
 def health():
     return {"status": "ok", "bot": "Red Bot 3.0"}
@@ -769,6 +785,7 @@ def callback():
     signature = request.headers.get("X-Line-Signature", "")
     expected = base64.b64encode(hmac.new(SECRET.encode(), raw, hashlib.sha256).digest()).decode()
     if not hmac.compare_digest(signature, expected): abort(400)
+    clean_expired_learning()
     for event in (request.get_json(silent=True) or {}).get("events", []):
         try: handle(event)
         except Exception: app.logger.exception("Webhook event failed")
