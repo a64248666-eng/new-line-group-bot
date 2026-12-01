@@ -390,55 +390,100 @@ def save_adjacent_pair(conn, group, message_id, context_since):
     """, (context_since, group, message_id))
 
 
-STATEMENT_SUBJECT = r"([가-힣A-Za-z0-9_]{1,30}?)(?:은|는|이|가)\s+"
-STATEMENT_LINE = re.compile(STATEMENT_SUBJECT + r"(.+)")
-PREFERENCE_LINE = re.compile(
-    r"(.+?)\s*(좋아해요?|좋아한다|좋아합니다|싫어해요?|싫어한다|싫어합니다)"
+PERSON_WITH_PARTICLE = r"([가-힣A-Za-z0-9_]{1,30}?)(?:은|는|이|가)\s+"
+PERSON_WITH_SPACE = r"([가-힣A-Za-z0-9_]{1,30})\s+"
+PERSON_STATEMENT = re.compile(PERSON_WITH_PARTICLE + r"(.+)")
+PERSON_QUESTION = re.compile(PERSON_WITH_PARTICLE + r"(.+)")
+PERSON_OVERVIEW = re.compile(
+    r"([가-힣A-Za-z0-9_]{1,30}?)(?:에\s*대해(?:서)?|에\s*관해|(?:은|는|이|가)?\s+)"
+    r"\s*(?:어떤 사람이야|무슨 사람이야|누구야|누구예요|(?:뭐\s*알아|.*알려\s*줘|.*말해\s*줘))"
 )
-DESCRIPTION_LINE = re.compile(r".+?(?:이에요|예요|입니다|이다|이야|야)")
-STATEMENT_QUESTION = re.compile(
-    STATEMENT_SUBJECT + r"(뭘|무엇을|뭐를|뭐)\s*(좋아해요?|좋아하니|싫어해요?|싫어하니)"
+NON_PERSON_SUBJECTS = {
+    "나", "저", "너", "그", "걔", "쟤", "이거", "그거", "저거",
+    "오늘", "내일", "어제", "여기", "거기", "이제", "뭐", "무엇",
+}
+PERSON_TOPICS = tuple(
+    (kind, re.compile(statement), re.compile(question))
+    for kind, statement, question in (
+        ("dislikes", r"싫어|안\s*좋아|좋아하(?:지\s*않|진\s*않)", r"싫어|안\s*좋아"),
+        ("likes", r"좋아|즐겨|최애|팬이", r"좋아|즐겨|최애|팬"),
+        ("nick", r"별명|닉네임|애칭|라고\s*불", r"별명|닉네임|애칭|뭐라고\s*불"),
+        ("hobby", r"취미|특기", r"취미|특기|뭐\s*하고\s*놀"),
+        ("home", r"살아|살고\s*있|살아요|에\s*산다|거주|출신|고향|이사", r"어디\s*(?:에\s*)?(?:살|거주)|어디\s*(?:출신|사람)|고향|사는\s*곳|거주지"),
+        ("work", r"직업|직장|회사|근무|출근|일해|일을\s*해|일하고|로\s*일|개발자|선생님|학생|프리랜서|간호사|디자이너|요리사", r"직업|직장|회사|근무|뭐\s*하는\s*사람|무슨\s*일|뭐\s*일|어디\s*서\s*일|어디\s*다녀"),
+        ("pets", r"반려|강아지|고양이|고양일|키우|키워", r"반려|강아지|고양이|뭐\s*키우|키우는"),
+        ("age", r"\d{1,3}\s*살|나이는", r"몇\s*살|나이"),
+        ("skill", r"(?:잘|못)\s*(?:해|하|먹|타|쳐|치|그려|그리|불러|부르)|할\s*줄", r"잘|못|할\s*줄"),
+        ("role", r"방장|부방장|관리자|운영진|팀장", r"방장|부방장|관리자|운영진|팀장|역할"),
+    )
 )
-DESCRIPTION_QUESTION = re.compile(
-    STATEMENT_SUBJECT + r"(?:누구야|누구예요|뭐 하는 사람이야|어떤 사람이야|무슨 사람이야)"
+DECLARATIVE_END = re.compile(
+    r"(?:이다|입니다|이에요|예요|이야|야|[가-힣]다|[가-힣]요|[가-힣]어|[가-힣]아|"
+    r"해|돼|가|와|워|여|줘|려|켜|있어|없어|먹어|먹음|있음|없음|함|인\s*듯)$"
 )
+QUESTION_WORD = re.compile(r"(?:^|\s)(?:누가|누구|어디(?:서|에)?|언제|무슨|무엇|뭘|뭐|왜|어떻게|몇)(?:\s|$)")
+PERSON_TERMS = re.compile(r"[가-힣a-z0-9]{2,}", re.IGNORECASE)
+GENERIC_TERMS = {"알려줘", "말해줘", "기억해", "아는", "있어", "있나", "하는", "어때", "정보"}
 
 
 def parse_statement(text):
     if "?" in text or "？" in text or not learnable(text):
         return None
-    match = STATEMENT_LINE.fullmatch(text.rstrip(".!。！"))
+    match = PERSON_STATEMENT.fullmatch(text.rstrip(".!。！"))
     if not match:
         return None
     subject, predicate = match.groups()
-    if subject in ("나", "저", "너", "그", "걔", "쟤", "이거", "그거", "저거", "오늘", "내일"):
+    if subject in NON_PERSON_SUBJECTS or QUESTION_WORD.search(predicate):
         return None
-    preference = PREFERENCE_LINE.fullmatch(predicate)
-    if preference:
-        return subject.casefold(), "likes" if preference[2].startswith("좋아") else "dislikes"
-    if DESCRIPTION_LINE.fullmatch(predicate):
-        return subject.casefold(), "description"
-    return None
+    if not DECLARATIVE_END.search(predicate):
+        return None
+    for kind, pattern, _ in PERSON_TOPICS:
+        if pattern.search(predicate):
+            return subject.casefold(), kind
+    return subject.casefold(), "description"
 
 
 def lookup_statement(conn, group, question):
     question = question.rstrip("?!？！，。.")
-    preference = STATEMENT_QUESTION.fullmatch(question)
-    if preference:
-        subject = preference[1]
-        kind = "likes" if preference[3].startswith("좋아") else "dislikes"
+    overview = PERSON_OVERVIEW.fullmatch(question)
+    if overview:
+        subject, detail = overview[1], ""
     else:
-        description = DESCRIPTION_QUESTION.fullmatch(question)
-        if not description:
+        match = PERSON_QUESTION.fullmatch(question)
+        if not match:
+            match = re.fullmatch(PERSON_WITH_SPACE + r"(.+)", question)
+        if not match:
             return None
-        subject, kind = description[1], "description"
-    row = conn.execute("""
-        SELECT body FROM learned_statements
-        WHERE group_id=%s AND subject=%s AND kind=%s
-        ORDER BY learned_at DESC,message_id DESC LIMIT 1
-    """, (group, subject.casefold(), kind)).fetchone()
-    if row:
-        return f"이 방에서 ‘{row[0]}’라고 말한 적이 있어."
+        subject, detail = match.groups()
+    kind = next((kind for kind, _, pattern in PERSON_TOPICS if pattern.search(detail)), None)
+    rows = conn.execute("""
+        SELECT kind,body FROM learned_statements
+        WHERE group_id=%s AND subject=%s
+        ORDER BY learned_at DESC,message_id DESC LIMIT 200
+    """, (group, subject.casefold())).fetchall()
+    chosen = []
+    if overview:
+        seen = set()
+        for category, body in rows:
+            if category in seen:
+                continue
+            chosen.append(body)
+            seen.add(category)
+            if len(chosen) == 5:
+                break
+    elif kind:
+        chosen = [body for category, body in rows if category == kind][:1]
+    else:
+        terms = {term for term in PERSON_TERMS.findall(detail) if term not in GENERIC_TERMS}
+        for _, body in rows:
+            statement = PERSON_STATEMENT.fullmatch(body.rstrip(".!。！"))
+            if statement and any(term in statement[2] for term in terms):
+                chosen = [body]
+                break
+    if len(chosen) == 1:
+        return f"이 방에서 ‘{chosen[0]}’라고 말한 적이 있어."
+    if chosen:
+        return "이 방에서 이런 말이 있었어.\n" + "\n".join(f"• {body}" for body in chosen)
     return None
 
 
