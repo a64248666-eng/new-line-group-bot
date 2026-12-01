@@ -459,27 +459,25 @@ def lookup_statement(conn, group, question):
     rows = conn.execute("""
         SELECT kind,body FROM learned_statements
         WHERE group_id=%s AND subject=%s
-        ORDER BY learned_at DESC,message_id DESC LIMIT 200
+        GROUP BY kind,body
+        ORDER BY MAX(learned_at) DESC,kind,body
     """, (group, subject.casefold())).fetchall()
-    chosen = []
+    candidates = {}
     if overview:
-        seen = set()
         for category, body in rows:
-            if category in seen:
-                continue
-            chosen.append(body)
-            seen.add(category)
-            if len(chosen) == 5:
-                break
+            candidates.setdefault(category, []).append(body)
+        chosen = [secrets.choice(answers) for answers in list(candidates.values())[:5]]
     elif kind:
-        chosen = [body for category, body in rows if category == kind][:1]
+        answers = [body for category, body in rows if category == kind]
+        chosen = [secrets.choice(answers)] if answers else []
     else:
         terms = {term for term in PERSON_TERMS.findall(detail) if term not in GENERIC_TERMS}
+        answers = set()
         for _, body in rows:
             statement = PERSON_STATEMENT.fullmatch(body.rstrip(".!。！"))
             if statement and any(term in statement[2] for term in terms):
-                chosen = [body]
-                break
+                answers.add(body)
+        chosen = [secrets.choice(sorted(answers))] if answers else []
     if len(chosen) == 1:
         return f"이 방에서 ‘{chosen[0]}’라고 말한 적이 있어."
     if chosen:
@@ -496,17 +494,22 @@ def choose_reply(text, rows):
     if not question:
         return None
     matches = {}
-    for known, answer, author, explicit in rows:
+    for known, answer, explicit in rows:
         candidate = normalize_chat(known)
         score = 1.0 if question == candidate else 0.0
         if not score and min(len(question), len(candidate)) >= 5:
             score = SequenceMatcher(None, question, candidate, autojunk=False).ratio()
         if score >= 0.68:
-            weighted_score = score + (0.08 if explicit else 0.0)
-            best, authors = matches.get(answer, (0.0, set()))
-            authors.add(author)
-            matches[answer] = (max(best, weighted_score), authors)
-    return max(matches, key=lambda answer: (matches[answer][0], len(matches[answer][1])), default=None)
+            rank = (score == 1.0, score + (0.08 if explicit else 0.0))
+            matches[answer] = max(matches.get(answer, rank), rank)
+    if not matches:
+        return None
+    exact, best_score = max(matches.values())
+    candidates = [
+        answer for answer, (is_exact, score) in matches.items()
+        if is_exact == exact and (exact or score >= best_score - 0.10)
+    ]
+    return secrets.choice(candidates)
 
 
 def learned_reply(group, text):
@@ -519,7 +522,7 @@ def learned_reply(group, text):
             return statement
         with conn.cursor(name="room_learned_answers") as cursor:
             cursor.execute("""
-                SELECT question,answer,author_id,explicit_reply FROM learned_pairs
+                SELECT question,answer,explicit_reply FROM learned_pairs
                 WHERE group_id=%s ORDER BY learned_at DESC,answer_id
             """, (group,))
             answer = choose_reply(text[:160], cursor)
