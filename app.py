@@ -40,7 +40,40 @@ def initialize():
             body TEXT NOT NULL, quoted_id TEXT, received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             PRIMARY KEY (group_id, message_id))""")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_learning_received ON learning_messages(received_at)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_learning_replies ON learning_messages(group_id,received_at DESC) WHERE quoted_id IS NOT NULL")
+        conn.execute("""CREATE TABLE IF NOT EXISTS learned_pairs (
+            group_id TEXT NOT NULL, question_id TEXT NOT NULL, answer_id TEXT NOT NULL,
+            question TEXT NOT NULL, answer TEXT NOT NULL, author_id TEXT NOT NULL,
+            learned_at TIMESTAMPTZ NOT NULL,
+            PRIMARY KEY (group_id, answer_id))""")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_learned_pairs_question ON learned_pairs(group_id,question_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_learning_quoted ON learning_messages(group_id,quoted_id)")
+        conn.execute("CREATE TABLE IF NOT EXISTS learning_migrations (name TEXT PRIMARY KEY)")
+        migrated = conn.execute("""
+            INSERT INTO learning_migrations (name) VALUES ('persist_reply_pairs')
+            ON CONFLICT DO NOTHING RETURNING name
+        """).fetchone()
+        if migrated:
+            save_learned_pairs(conn)
+
+
+def save_learned_pairs(conn, group=None, message_id=None):
+    scope = ""
+    params = ()
+    if group is not None:
+        scope = "AND a.group_id=%s AND (a.message_id=%s OR a.quoted_id=%s)"
+        params = (group, message_id, message_id)
+    conn.execute(f"""
+        INSERT INTO learned_pairs (group_id,question_id,answer_id,question,answer,author_id,learned_at)
+        SELECT a.group_id,q.message_id,a.message_id,q.body,a.body,a.author_id,a.received_at
+        FROM learning_messages AS a
+        JOIN learning_messages AS q
+          ON q.group_id=a.group_id AND q.message_id=a.quoted_id
+        WHERE a.author_id<>q.author_id
+          AND a.received_at > NOW() - INTERVAL '30 days'
+          AND q.received_at > NOW() - INTERVAL '30 days'
+          {scope}
+        ON CONFLICT DO NOTHING
+    """, params)
 
 
 def headers():
@@ -307,12 +340,16 @@ def learnable(text):
 def learn_from_message(conn, group, user, message, text):
     if not message.get("id") or not learnable(text) or (message.get("mention") or {}).get("mentionees"):
         return
+    room = conn.execute(
+        "SELECT enabled FROM learning_rooms WHERE group_id=%s FOR UPDATE", (group,)
+    ).fetchone()
+    if not room or not room[0]:
+        return
     conn.execute("""
         INSERT INTO learning_messages (group_id,message_id,author_id,body,quoted_id)
-        SELECT group_id,%s,%s,%s,%s FROM learning_rooms
-        WHERE group_id=%s AND enabled FOR SHARE
-        ON CONFLICT DO NOTHING
-    """, (message["id"], user, text, message.get("quotedMessageId"), group))
+        VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING
+    """, (group, message["id"], user, text, message.get("quotedMessageId")))
+    save_learned_pairs(conn, group, message["id"])
 
 
 def normalize_chat(text):
@@ -341,16 +378,13 @@ def learned_reply(group, text):
         room = conn.execute("SELECT enabled FROM learning_rooms WHERE group_id=%s", (group,)).fetchone()
         if not room or not room[0]:
             return "이 방의 대화 학습이 꺼져 있어. 관리자가 /학습켜기로 시작할 수 있어."
-        rows = conn.execute("""
-            SELECT q.body,a.body,a.author_id FROM learning_messages AS a
-            JOIN learning_messages AS q
-              ON q.group_id=a.group_id AND q.message_id=a.quoted_id
-            WHERE a.group_id=%s AND a.quoted_id IS NOT NULL AND a.author_id<>q.author_id
-              AND a.received_at > NOW() - INTERVAL '30 days'
-              AND q.received_at > NOW() - INTERVAL '30 days'
-            ORDER BY a.received_at DESC LIMIT 1000
-        """, (group,)).fetchall()
-    return choose_reply(text[:160], rows) or "아직 그 말에는 어떻게 답할지 모르겠어 ㅋㅋ"
+        with conn.cursor(name="room_learned_answers") as cursor:
+            cursor.execute("""
+                SELECT question,answer,author_id FROM learned_pairs
+                WHERE group_id=%s ORDER BY learned_at DESC,answer_id
+            """, (group,))
+            answer = choose_reply(text[:160], cursor)
+    return answer or "아직 그 말에는 어떻게 답할지 모르겠어 ㅋㅋ"
 
 
 def learning_command(token, group, command, answer):
@@ -363,19 +397,22 @@ def learning_command(token, group, command, answer):
             """, (group, enabled))
             if enabled:
                 result = (
-                    "이 방의 자동 학습을 켰어. 지금부터 일반 텍스트를 약 30일간 보관하고 "
-                    "LINE 답장으로 이어진 대화에서 답변을 배워. /학습끄기로 끌 수 있어."
+                    "이 방의 자동 학습을 켰어. 일반 텍스트는 약 30일간 보관하고, "
+                    "LINE 답장에서 배운 질문과 답은 계속 기억해. /학습끄기로 끌 수 있어."
                 )
             else:
                 result = "이 방의 자동 학습과 학습 답변을 껐어."
         elif not answer:
             result = "사용법 /학습삭제 지울 답변 전체"
         else:
-            deleted = conn.execute(
-                "DELETE FROM learning_messages WHERE group_id=%s AND body=%s",
-                (group, answer.strip()),
-            ).rowcount
-            result = f"일치하는 학습 메시지 {deleted}개를 지웠어."
+            target = answer.strip()
+            conn.execute("SELECT 1 FROM learning_rooms WHERE group_id=%s FOR UPDATE", (group,))
+            deleted = conn.execute("""
+                DELETE FROM learned_pairs WHERE group_id=%s AND (answer=%s OR question=%s)
+            """, (group, target, target)).rowcount
+            conn.execute("DELETE FROM learning_messages WHERE group_id=%s AND body=%s",
+                         (group, target))
+            result = f"일치하는 학습 대화 {deleted}개를 지웠어."
     reply(token, result)
 
 
@@ -417,9 +454,15 @@ def handle(event):
     group, user = source.get("groupId"), source.get("userId")
     message = event.get("message") or {}
     if event.get("type") == "unsend" and group:
-        with db() as conn:
-            conn.execute("DELETE FROM learning_messages WHERE group_id=%s AND message_id=%s",
-                         (group, (event.get("unsend") or {}).get("messageId")))
+        message_id = (event.get("unsend") or {}).get("messageId")
+        if message_id:
+            with db() as conn:
+                conn.execute("SELECT 1 FROM learning_rooms WHERE group_id=%s FOR UPDATE", (group,))
+                conn.execute("""
+                    DELETE FROM learned_pairs WHERE group_id=%s AND (question_id=%s OR answer_id=%s)
+                """, (group, message_id, message_id))
+                conn.execute("DELETE FROM learning_messages WHERE group_id=%s AND message_id=%s",
+                             (group, message_id))
         return
     if event.get("type") != "message" or message.get("type") != "text" or not group or not user: return
     token = event.get("replyToken")
