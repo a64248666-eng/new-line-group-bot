@@ -4,7 +4,9 @@ from zoneinfo import ZoneInfo
 from threading import Lock
 import requests, psycopg
 from flask import Flask, request, abort
-from difflib import SequenceMatcher
+from functools import lru_cache
+from kiwipiepy import Kiwi
+from rapidfuzz import fuzz
 
 app = Flask(__name__)
 logging.basicConfig(level=logging.INFO)
@@ -520,12 +522,22 @@ def chat_intent(normalized):
     return None
 
 
+_kiwi_lock = Lock()
+_kiwi = None
+
+
+@lru_cache(maxsize=4096)
 def chat_terms(text):
-    return {
-        re.sub(r"(?:으로|에서|에게|은|는|이|가|을|를|에|도|만)$", "", word)
-        for word in re.findall(r"[가-힣a-z0-9]{2,}", text.casefold())
-        if word not in CHAT_FILLER
-    } - {""}
+    global _kiwi
+    with _kiwi_lock:
+        if _kiwi is None:
+            _kiwi = Kiwi(num_workers=1, load_multi_dict=False)
+        tokens = _kiwi.tokenize(text.casefold())
+    return frozenset(
+        token.form for token in tokens
+        if token.tag.startswith(("NN", "VV", "VA", "XR", "SL", "SN", "MAG"))
+        and token.form not in CHAT_FILLER
+    )
 
 
 def follows_message(question, answer, elapsed):
@@ -551,12 +563,12 @@ def match_chat(question, intent, terms, known):
         return 0.94 if intent == known_intent else 0.0
     if min(len(question), len(candidate)) < 5:
         return 0.0
-    character_score = SequenceMatcher(None, question, candidate, autojunk=False).ratio()
+    character_score = fuzz.ratio(question, candidate) / 100
     known_terms = chat_terms(known)
     if not terms or not known_terms:
         return character_score
-    word_score = len(terms & known_terms) / len(terms | known_terms)
-    return max(character_score, 0.55 * character_score + 0.45 * word_score)
+    token_score = fuzz.token_sort_ratio(" ".join(sorted(terms)), " ".join(sorted(known_terms))) / 100
+    return max(character_score, 0.85 * token_score)
 
 
 def choose_reply(text, rows):
