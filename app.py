@@ -534,10 +534,56 @@ def lookup_statement(conn, group, user, question):
                 answers.add(body)
         chosen = [secrets.choice(sorted(answers))] if answers else []
     if len(chosen) == 1:
-        return f"이 방에서 ‘{chosen[0]}’라고 말한 적이 있어."
+        return conversational_statement(chosen[0])
     if chosen:
-        return "이 방에서 이런 말이 있었어.\n" + "\n".join(f"• {body}" for body in chosen)
+        return "내가 들은 건 이 정도야.\n" + "\n".join(conversational_statement(body) for body in chosen)
     return None
+
+
+REPORTED_ENDINGS = (
+    ("안 좋아해", "안 좋아한다고"),
+    ("좋아해", "좋아한다고"),
+    ("싫어해", "싫어한다고"),
+    ("살아", "산다고"),
+    ("일해", "일한다고"),
+    ("키워", "키운다고"),
+    ("못 먹어", "못 먹는다고"),
+    ("이야", "이라고"),
+    ("이에요", "이라고"),
+    ("예요", "라고"),
+    ("입니다", "이라고"),
+)
+
+
+def conversational_statement(body):
+    statement = PERSON_STATEMENT.fullmatch(body.rstrip(".!。！"))
+    if not statement:
+        return f"방에서 ‘{body}’라는 말이 나왔어."
+    detail = statement[2]
+    for ending, reported in REPORTED_ENDINGS:
+        if detail.endswith(ending):
+            return f"{detail[:-len(ending)]}{reported} 들었어."
+    return f"‘{body}’라고 하더라."
+
+
+SMALL_TALK = (
+    (re.compile(r"안녕(?:하세요)?|안뇽|하이|반가워|hello|hi"), ("안녕 ㅋㅋ 잘 지냈어?", "오, 반가워! 오늘 어땠어?")),
+    (re.compile(r"심심해(?:죽겠어)?|놀아줘"), ("그럼 우리 수다나 떨자 ㅋㅋ 요즘 뭐가 재밌어?", "나 여기 있어 ㅋㅋ 무슨 얘기 할까?")),
+    (re.compile(r"뭐해|뭐하고있어|뭐하냐"), ("나? 방에서 수다 듣고 있지 ㅋㅋ 넌 뭐 해?", "네 말 기다리고 있었지 ㅋㅋ")),
+    (re.compile(r"고마워(?:요)?|감사해(?:요)?|감사합니다"), ("뭘 이런 걸로 ㅋㅋ", "언제든지 😄")),
+    (re.compile(r"잘자(?:요)?|굿나잇"), ("잘 자! 내일 또 얘기하자.", "굿나잇 🌙")),
+)
+
+
+def small_talk_reply(text):
+    normalized = normalize_chat(text)
+    for pattern, replies in SMALL_TALK:
+        if pattern.fullmatch(normalized):
+            return secrets.choice(replies)
+    return secrets.choice((
+        "음, 그 얘긴 아직 잘 모르겠어. 조금만 더 말해줄래?",
+        "그건 아직 모르겠네 ㅋㅋ 다른 얘기 해볼까?",
+    ))
 
 
 def normalize_chat(text):
@@ -647,7 +693,7 @@ def learned_reply(group, user, text):
                 WHERE group_id=%s ORDER BY learned_at DESC,answer_id
             """, (group,))
             answer = choose_reply(text[:160], cursor)
-    return answer or "아직 그 말에는 어떻게 답할지 모르겠어 ㅋㅋ"
+    return answer or small_talk_reply(text)
 
 
 def learning_command(token, group, command, answer):
