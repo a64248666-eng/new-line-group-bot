@@ -371,23 +371,31 @@ def learn_from_message(conn, group, user, message, text):
 
 
 def save_adjacent_pair(conn, group, message_id, context_since):
+    row = conn.execute("""
+        SELECT q.message_id,q.body,a.body,q.author_id,a.author_id,
+               EXTRACT(EPOCH FROM a.received_at-q.received_at)
+        FROM learning_messages AS a
+        JOIN LATERAL (
+            SELECT message_id,body,author_id,received_at FROM learning_messages
+            WHERE group_id=a.group_id AND received_at >= %s
+              AND received_at >= a.received_at - INTERVAL '45 seconds'
+              AND (received_at,message_id) < (a.received_at,a.message_id)
+            ORDER BY received_at DESC,message_id DESC LIMIT 1
+        ) AS q ON TRUE
+        WHERE a.group_id=%s AND a.message_id=%s AND a.quoted_id IS NULL
+    """, (context_since, group, message_id)).fetchone()
+    if not row:
+        return
+    question_id, question, answer, question_author, answer_author, elapsed = row
+    if question_author == answer_author or not follows_message(question, answer, elapsed):
+        return
     conn.execute("""
         INSERT INTO learned_pairs
             (group_id,question_id,answer_id,question,answer,author_id,learned_at,explicit_reply)
-        SELECT a.group_id,q.message_id,a.message_id,q.body,a.body,a.author_id,a.received_at,FALSE
-        FROM learning_messages AS a
-        JOIN LATERAL (
-            SELECT message_id,body FROM learning_messages
-            WHERE group_id=a.group_id AND author_id<>a.author_id
-              AND received_at >= %s
-              AND received_at >= a.received_at - INTERVAL '45 seconds'
-              AND (received_at,message_id) < (a.received_at,a.message_id)
-            ORDER BY received_at DESC,message_id DESC
-            LIMIT 1
-        ) AS q ON TRUE
-        WHERE a.group_id=%s AND a.message_id=%s AND a.quoted_id IS NULL
+        SELECT group_id,%s,message_id,%s,body,author_id,received_at,FALSE
+        FROM learning_messages WHERE group_id=%s AND message_id=%s
         ON CONFLICT DO NOTHING
-    """, (context_since, group, message_id))
+    """, (question_id, question, group, message_id))
 
 
 PERSON_WITH_PARTICLE = r"([가-힣A-Za-z0-9_]{1,30}?)(?:은|는|이|가)\s+"
@@ -489,27 +497,83 @@ def normalize_chat(text):
     return "".join(re.findall(r"[가-힣a-z0-9]+", text.casefold()))
 
 
+CHAT_INTENTS = (
+    ("dinner", re.compile(r"저메추|(?:저녁|석식|저녁밥).*(?:메뉴|추천|먹)")),
+    ("lunch", re.compile(r"점메추|(?:점심|중식|점심밥).*(?:메뉴|추천|먹)")),
+    ("breakfast", re.compile(r"아메추|(?:아침|조식|아침밥).*(?:메뉴|추천|먹)")),
+    ("meal", re.compile(r"메뉴추천|(?:뭐|무엇)(?:를)?먹(?:을|지|자|으면)")),
+    ("greeting", re.compile(r"(?:안녕(?:하세요|하십니까)?|안뇽|하이|반가워(?:요)?|hello|hi)")),
+)
+CHAT_FILLER = {"오늘", "지금", "혹시", "그냥", "진짜", "뭐", "어떤", "추천", "알려줘", "추천해줘"}
+QUESTION_END = re.compile(
+    r"[?？]\s*$|(?:뭐\s*(?:해|먹지|먹을까)|어디\s*(?:가|야|살아)|"
+    r"누구야|어떻게\s*해|(?:할까|갈까|일까|맞아)|(?:추천|알려|말해)\s*줘)[.!…~ㅋㅎ]*$"
+)
+ANSWER_CUE = re.compile(r"^(?:응|ㅇㅇ|아니|아냐|네|맞아|그래)(?:$|[\s.!?,ㅋㅎ])")
+FOOD_ANSWER = re.compile(r"먹|메뉴|추천|제육|치킨|피자|국밥|라면|김밥|돈까스|돈가스|떡볶이|고기|찌개|햄버거|초밥|파스타")
+
+
+def chat_intent(normalized):
+    for intent, pattern in CHAT_INTENTS:
+        if pattern.fullmatch(normalized) if intent == "greeting" else pattern.search(normalized):
+            return intent
+    return None
+
+
+def chat_terms(text):
+    return {
+        re.sub(r"(?:으로|에서|에게|은|는|이|가|을|를|에|도|만)$", "", word)
+        for word in re.findall(r"[가-힣a-z0-9]{2,}", text.casefold())
+        if word not in CHAT_FILLER
+    } - {""}
+
+
+def follows_message(question, answer, elapsed):
+    if QUESTION_END.search(answer):
+        return False
+    shared = chat_terms(question) & chat_terms(answer)
+    intent = chat_intent(normalize_chat(question))
+    if intent == "greeting":
+        return chat_intent(normalize_chat(answer)) == "greeting"
+    if intent in ("meal", "dinner", "lunch", "breakfast"):
+        return bool(shared or FOOD_ANSWER.search(answer))
+    if QUESTION_END.search(question):
+        return bool(shared or ANSWER_CUE.search(answer) or (elapsed <= 12 and len(answer) <= 24))
+    return bool(shared or (elapsed <= 15 and ANSWER_CUE.search(answer)))
+
+
+def match_chat(question, intent, terms, known):
+    candidate = normalize_chat(known)
+    if candidate == question:
+        return 1.0
+    known_intent = chat_intent(candidate)
+    if intent or known_intent:
+        return 0.94 if intent == known_intent else 0.0
+    if min(len(question), len(candidate)) < 5:
+        return 0.0
+    character_score = SequenceMatcher(None, question, candidate, autojunk=False).ratio()
+    known_terms = chat_terms(known)
+    if not terms or not known_terms:
+        return character_score
+    word_score = len(terms & known_terms) / len(terms | known_terms)
+    return max(character_score, 0.55 * character_score + 0.45 * word_score)
+
+
 def choose_reply(text, rows):
     question = normalize_chat(text)
     if not question:
         return None
+    intent, terms = chat_intent(question), chat_terms(text)
     matches = {}
     for known, answer, explicit in rows:
-        candidate = normalize_chat(known)
-        score = 1.0 if question == candidate else 0.0
-        if not score and min(len(question), len(candidate)) >= 5:
-            score = SequenceMatcher(None, question, candidate, autojunk=False).ratio()
+        score = match_chat(question, intent, terms, known)
         if score >= 0.68:
-            rank = (score == 1.0, score + (0.08 if explicit else 0.0))
-            matches[answer] = max(matches.get(answer, rank), rank)
+            weighted = score + (0.07 if explicit else 0.0)
+            matches[answer] = max(matches.get(answer, 0.0), weighted)
     if not matches:
         return None
-    exact, best_score = max(matches.values())
-    candidates = [
-        answer for answer, (is_exact, score) in matches.items()
-        if is_exact == exact and (exact or score >= best_score - 0.10)
-    ]
-    return secrets.choice(candidates)
+    cutoff = max(matches.values()) - 0.10
+    return secrets.choice([answer for answer, score in matches.items() if score >= cutoff])
 
 
 def learned_reply(group, text):
