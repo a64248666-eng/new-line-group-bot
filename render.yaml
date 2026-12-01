@@ -15,7 +15,3 @@ services:
         sync: false
       - key: ADMIN_USER_IDS
         sync: false
-      - key: GEMINI_API_KEY
-        sync: false
-      - key: GEMINI_MODEL
-        value: gemini-2.5-flash
