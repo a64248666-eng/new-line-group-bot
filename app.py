@@ -47,6 +47,11 @@ def initialize():
             question TEXT NOT NULL, answer TEXT NOT NULL, author_id TEXT NOT NULL,
             learned_at TIMESTAMPTZ NOT NULL,
             PRIMARY KEY (group_id, answer_id))""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS question_context (
+            group_id TEXT NOT NULL, user_id TEXT NOT NULL, subject TEXT NOT NULL,
+            touched_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+            PRIMARY KEY (group_id,user_id))""")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_question_context_age ON question_context(touched_at)")
         conn.execute("""CREATE TABLE IF NOT EXISTS learned_statements (
             group_id TEXT NOT NULL, message_id TEXT NOT NULL, subject TEXT NOT NULL,
             kind TEXT NOT NULL, body TEXT NOT NULL,
@@ -453,25 +458,65 @@ def parse_statement(text):
     return subject.casefold(), "description"
 
 
-def lookup_statement(conn, group, question):
-    question = question.rstrip("?!？！，。.")
-    overview = PERSON_OVERVIEW.fullmatch(question)
-    if overview:
-        subject, detail = overview[1], ""
-    else:
-        match = PERSON_QUESTION.fullmatch(question)
-        if not match:
-            match = re.fullmatch(PERSON_WITH_SPACE + r"(.+)", question)
-        if not match:
-            return None
-        subject, detail = match.groups()
-    kind = next((kind for kind, _, pattern in PERSON_TOPICS if pattern.search(detail)), None)
-    rows = conn.execute("""
+FOLLOW_UP_PREFIX = re.compile(r"^(?:(?:그럼|그러면)(?:[,，]\s*|\s+))?(?:그\s*사람(?:은|는|이|가)?\s+)?")
+FOLLOW_UP_QUESTION = re.compile(
+    r"^(?:어디|무슨\s*일|뭐\s*(?:하는|일|좋아|싫어|키우)|별명|닉네임|애칭|취미|특기|"
+    r"직업|직장|회사|고향|나이|몇\s*살|어떤\s*사람|누구|사는\s*곳|거주지|역할)"
+)
+
+
+def statement_rows(conn, group, subject):
+    return conn.execute("""
         SELECT kind,body FROM learned_statements
         WHERE group_id=%s AND subject=%s
         GROUP BY kind,body
         ORDER BY MAX(learned_at) DESC,kind,body
     """, (group, subject.casefold())).fetchall()
+
+
+def lookup_statement(conn, group, user, question):
+    detail = FOLLOW_UP_PREFIX.sub("", question.rstrip("?!？！，。."))
+    overview = PERSON_OVERVIEW.fullmatch(detail)
+    rows = []
+    explicit = None
+    if overview:
+        subject = overview[1]
+        rows = statement_rows(conn, group, subject)
+        if rows:
+            detail = ""
+    else:
+        explicit = PERSON_QUESTION.fullmatch(detail)
+        if not explicit:
+            explicit = re.fullmatch(PERSON_WITH_SPACE + r"(.+)", detail)
+        if explicit:
+            subject = explicit[1]
+            rows = statement_rows(conn, group, subject)
+            if rows:
+                detail = explicit[2]
+    if not rows:
+        if not FOLLOW_UP_QUESTION.match(detail):
+            if overview or (explicit and any(pattern.search(explicit[2]) for _, _, pattern in PERSON_TOPICS)):
+                conn.execute("DELETE FROM question_context WHERE group_id=%s AND user_id=%s", (group, user))
+            return None
+        context = conn.execute("""
+            SELECT subject FROM question_context
+            WHERE group_id=%s AND user_id=%s
+              AND touched_at > NOW() - INTERVAL '5 minutes'
+        """, (group, user)).fetchone()
+        if not context:
+            return None
+        subject = context[0]
+        rows = statement_rows(conn, group, subject)
+        if not rows:
+            return None
+        overview = re.fullmatch(r"어떤 사람이야|누구야|누구예요", detail)
+
+    conn.execute("""
+        INSERT INTO question_context (group_id,user_id,subject) VALUES (%s,%s,%s)
+        ON CONFLICT (group_id,user_id) DO UPDATE
+        SET subject=EXCLUDED.subject,touched_at=clock_timestamp()
+    """, (group, user, subject.casefold()))
+    kind = next((kind for kind, _, pattern in PERSON_TOPICS if pattern.search(detail)), None)
     candidates = {}
     if overview:
         for category, body in rows:
@@ -588,12 +633,12 @@ def choose_reply(text, rows):
     return secrets.choice([answer for answer, score in matches.items() if score >= cutoff])
 
 
-def learned_reply(group, text):
+def learned_reply(group, user, text):
     with db() as conn:
         room = conn.execute("SELECT enabled FROM learning_rooms WHERE group_id=%s", (group,)).fetchone()
         if not room or not room[0]:
             return "이 방의 대화 학습이 꺼져 있어. 관리자가 /학습켜기로 시작할 수 있어."
-        statement = lookup_statement(conn, group, text)
+        statement = lookup_statement(conn, group, user, text)
         if statement:
             return statement
         with conn.cursor(name="room_learned_answers") as cursor:
@@ -622,6 +667,7 @@ def learning_command(token, group, command, answer):
                     "가까운 일반 대화와 LINE 답장에서 배운 대화 및 한 줄 정보는 계속 기억해. /학습끄기로 끌 수 있어."
                 )
             else:
+                conn.execute("DELETE FROM question_context WHERE group_id=%s", (group,))
                 result = "이 방의 자동 학습과 학습 답변을 껐어."
         elif not answer:
             result = "사용법 /학습삭제 지울 답변 전체"
@@ -998,7 +1044,7 @@ def handle(event):
             return
         answer = local_answer(question)
         if answer is None:
-            answer = learned_reply(group, question)
+            answer = learned_reply(group, user, question)
         reply(token, answer)
 
 
@@ -1043,6 +1089,7 @@ def clean_expired_learning():
             if _learning_cleanup_day != day:
                 with db() as conn:
                     conn.execute("DELETE FROM learning_messages WHERE received_at <= NOW() - INTERVAL '30 days'")
+                    conn.execute("DELETE FROM question_context WHERE touched_at <= NOW() - INTERVAL '5 minutes'")
                 _learning_cleanup_day = day
 
 
