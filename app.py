@@ -4,6 +4,7 @@ from zoneinfo import ZoneInfo
 from threading import Lock
 import requests, psycopg
 from flask import Flask, request, abort
+from urllib3.util import Timeout
 
 app = Flask(__name__)
 logging.basicConfig(level=logging.INFO)
@@ -299,35 +300,45 @@ def ai(question):
     if needs_live:
         payload["tools"] = [{"google_search": {}}]
         payload["generationConfig"].pop("thinkingConfig", None)
-    def generate(model):
+    # Leave time for the LINE reply within Gunicorn's webhook timeout.
+    deadline = time.monotonic() + 15
+
+    def gemini_timeout(max_seconds):
+        remaining = deadline - time.monotonic()
+        if remaining < 1:
+            raise requests.Timeout("Gemini response budget exhausted")
+        return Timeout(total=min(remaining, max_seconds), connect=3)
+
+    def generate(model, *, use_thinking=True):
         # Enable modest reasoning for Gemini 2.5 Flash; leave newer models on their defaults.
-        if model.startswith("gemini-2.5-flash") and "lite" not in model:
+        if use_thinking and model.startswith("gemini-2.5-flash") and "lite" not in model:
             payload["generationConfig"]["thinkingConfig"] = {"thinkingBudget": 256}
         else:
             payload["generationConfig"].pop("thinkingConfig", None)
         response = None
-        for attempt in range(3):
+        for attempt in range(2):
+            timeout = gemini_timeout(12)
             try:
                 response = requests.post(f"{base}/models/{model}:generateContent",
-                    headers={"x-goog-api-key": GEMINI_KEY}, json=payload, timeout=20)
+                    headers={"x-goog-api-key": GEMINI_KEY}, json=payload, timeout=timeout)
             except requests.RequestException:
-                if attempt == 2:
+                if attempt or deadline - time.monotonic() < 2:
                     raise
-                time.sleep(attempt + 1)
-                continue
-            if response.status_code not in (500, 502, 503, 504):
-                return response
-            if attempt < 2:
-                time.sleep(attempt + 1)
+            else:
+                if response.status_code not in (500, 502, 503, 504):
+                    return response
+                if deadline - time.monotonic() < 2:
+                    return response
+            if not attempt:
+                time.sleep(0.5)
         return response
     try:
         model = _working_gemini_model or GEMINI_MODEL
         r = generate(model)
         if r.status_code == 400 and "thinking" in r.text.lower():
-            payload["generationConfig"].pop("thinkingConfig", None)
-            r = generate(model)
+            r = generate(model, use_thinking=False)
         if r.status_code == 404:
-            listing = requests.get(f"{base}/models", headers={"x-goog-api-key": GEMINI_KEY}, timeout=10)
+            listing = requests.get(f"{base}/models", headers={"x-goog-api-key": GEMINI_KEY}, timeout=gemini_timeout(4))
             if listing.ok:
                 models = [m.get("name", "").removeprefix("models/") for m in listing.json().get("models", [])
                           if "generateContent" in m.get("supportedGenerationMethods", [])]
@@ -339,8 +350,7 @@ def ai(question):
                     if candidate == model: continue
                     r = generate(candidate)
                     if r.status_code == 400 and "thinking" in r.text.lower():
-                        payload["generationConfig"].pop("thinkingConfig", None)
-                        r = generate(candidate)
+                        r = generate(candidate, use_thinking=False)
                     if r.status_code != 404:
                         model = candidate
                         break
@@ -381,7 +391,11 @@ def ai(question):
             if sources:
                 answer += "\n\n🔎 확인한 출처:\n" + "\n".join(f"• {title}: {uri}" for title, uri in sources)
         return answer[:4800]
-    except (requests.RequestException, ValueError, IndexError, KeyError):
+    except requests.Timeout:
+        app.logger.warning("Gemini response timed out")
+        return "⏳ AI 응답이 늦어지고 있어. 잠시 후 다시 질문해 줘."
+    except (requests.RequestException, ValueError, IndexError, KeyError) as exc:
+        app.logger.warning("Gemini response failed: %s", type(exc).__name__)
         return "AI 연결에 문제가 있어요."
 
 
