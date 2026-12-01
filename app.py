@@ -45,6 +45,13 @@ def initialize():
             question TEXT NOT NULL, answer TEXT NOT NULL, author_id TEXT NOT NULL,
             learned_at TIMESTAMPTZ NOT NULL,
             PRIMARY KEY (group_id, answer_id))""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS learned_statements (
+            group_id TEXT NOT NULL, message_id TEXT NOT NULL, subject TEXT NOT NULL,
+            kind TEXT NOT NULL, body TEXT NOT NULL,
+            learned_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+            PRIMARY KEY (group_id,message_id))""")
+        conn.execute("""CREATE INDEX IF NOT EXISTS idx_learned_statements_lookup
+            ON learned_statements(group_id,subject,kind,learned_at DESC)""")
         conn.execute("ALTER TABLE learned_pairs ADD COLUMN IF NOT EXISTS explicit_reply BOOLEAN NOT NULL DEFAULT TRUE")
         conn.execute("ALTER TABLE learning_rooms ADD COLUMN IF NOT EXISTS context_since TIMESTAMPTZ NOT NULL DEFAULT NOW()")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_learning_context ON learning_messages(group_id,received_at DESC,message_id DESC)")
@@ -352,6 +359,12 @@ def learn_from_message(conn, group, user, message, text):
         INSERT INTO learning_messages (group_id,message_id,author_id,body,quoted_id,received_at)
         VALUES (%s,%s,%s,%s,%s,clock_timestamp()) ON CONFLICT DO NOTHING
     """, (group, message["id"], user, text, message.get("quotedMessageId")))
+    statement = parse_statement(text)
+    if statement:
+        conn.execute("""
+            INSERT INTO learned_statements (group_id,message_id,subject,kind,body)
+            VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING
+        """, (group, message["id"], *statement, text))
     save_learned_pairs(conn, group, message["id"])
     if not message.get("quotedMessageId"):
         save_adjacent_pair(conn, group, message["id"], room[1])
@@ -375,6 +388,58 @@ def save_adjacent_pair(conn, group, message_id, context_since):
         WHERE a.group_id=%s AND a.message_id=%s AND a.quoted_id IS NULL
         ON CONFLICT DO NOTHING
     """, (context_since, group, message_id))
+
+
+STATEMENT_SUBJECT = r"([가-힣A-Za-z0-9_]{1,30}?)(?:은|는|이|가)\s+"
+STATEMENT_LINE = re.compile(STATEMENT_SUBJECT + r"(.+)")
+PREFERENCE_LINE = re.compile(
+    r"(.+?)\s*(좋아해요?|좋아한다|좋아합니다|싫어해요?|싫어한다|싫어합니다)"
+)
+DESCRIPTION_LINE = re.compile(r".+?(?:이에요|예요|입니다|이다|이야|야)")
+STATEMENT_QUESTION = re.compile(
+    STATEMENT_SUBJECT + r"(뭘|무엇을|뭐를|뭐)\s*(좋아해요?|좋아하니|싫어해요?|싫어하니)"
+)
+DESCRIPTION_QUESTION = re.compile(
+    STATEMENT_SUBJECT + r"(?:누구야|누구예요|뭐 하는 사람이야|어떤 사람이야|무슨 사람이야)"
+)
+
+
+def parse_statement(text):
+    if "?" in text or "？" in text or not learnable(text):
+        return None
+    match = STATEMENT_LINE.fullmatch(text.rstrip(".!。！"))
+    if not match:
+        return None
+    subject, predicate = match.groups()
+    if subject in ("나", "저", "너", "그", "걔", "쟤", "이거", "그거", "저거", "오늘", "내일"):
+        return None
+    preference = PREFERENCE_LINE.fullmatch(predicate)
+    if preference:
+        return subject.casefold(), "likes" if preference[2].startswith("좋아") else "dislikes"
+    if DESCRIPTION_LINE.fullmatch(predicate):
+        return subject.casefold(), "description"
+    return None
+
+
+def lookup_statement(conn, group, question):
+    question = question.rstrip("?!？！，。.")
+    preference = STATEMENT_QUESTION.fullmatch(question)
+    if preference:
+        subject = preference[1]
+        kind = "likes" if preference[3].startswith("좋아") else "dislikes"
+    else:
+        description = DESCRIPTION_QUESTION.fullmatch(question)
+        if not description:
+            return None
+        subject, kind = description[1], "description"
+    row = conn.execute("""
+        SELECT body FROM learned_statements
+        WHERE group_id=%s AND subject=%s AND kind=%s
+        ORDER BY learned_at DESC,message_id DESC LIMIT 1
+    """, (group, subject.casefold(), kind)).fetchone()
+    if row:
+        return f"이 방에서 ‘{row[0]}’라고 말한 적이 있어."
+    return None
 
 
 def normalize_chat(text):
@@ -404,6 +469,9 @@ def learned_reply(group, text):
         room = conn.execute("SELECT enabled FROM learning_rooms WHERE group_id=%s", (group,)).fetchone()
         if not room or not room[0]:
             return "이 방의 대화 학습이 꺼져 있어. 관리자가 /학습켜기로 시작할 수 있어."
+        statement = lookup_statement(conn, group, text)
+        if statement:
+            return statement
         with conn.cursor(name="room_learned_answers") as cursor:
             cursor.execute("""
                 SELECT question,answer,author_id,explicit_reply FROM learned_pairs
@@ -427,7 +495,7 @@ def learning_command(token, group, command, answer):
             if enabled:
                 result = (
                     "이 방의 자동 학습을 켰어. 일반 텍스트는 약 30일간 보관하고, "
-                    "가까운 일반 대화와 LINE 답장에서 배운 질문과 답은 계속 기억해. /학습끄기로 끌 수 있어."
+                    "가까운 일반 대화와 LINE 답장에서 배운 대화 및 한 줄 정보는 계속 기억해. /학습끄기로 끌 수 있어."
                 )
             else:
                 result = "이 방의 자동 학습과 학습 답변을 껐어."
@@ -441,7 +509,11 @@ def learning_command(token, group, command, answer):
             """, (group, target, target)).rowcount
             conn.execute("DELETE FROM learning_messages WHERE group_id=%s AND body=%s",
                          (group, target))
-            result = f"일치하는 학습 대화 {deleted}개를 지웠어."
+            statements = conn.execute(
+                "DELETE FROM learned_statements WHERE group_id=%s AND body=%s",
+                (group, target),
+            ).rowcount
+            result = f"일치하는 학습 대화 {deleted}개와 정보 {statements}개를 지웠어."
     reply(token, result)
 
 
@@ -490,6 +562,8 @@ def handle(event):
                 conn.execute("""
                     DELETE FROM learned_pairs WHERE group_id=%s AND (question_id=%s OR answer_id=%s)
                 """, (group, message_id, message_id))
+                conn.execute("DELETE FROM learned_statements WHERE group_id=%s AND message_id=%s",
+                             (group, message_id))
                 conn.execute("DELETE FROM learning_messages WHERE group_id=%s AND message_id=%s",
                              (group, message_id))
         return
