@@ -912,19 +912,19 @@ def handle(event):
               (f"\n최초 설정 관리자는 변경 불가: {protected}명" if protected else "") +
               "\n이 단체방에만 적용돼.")
         return
-    if text in ("*도움말", "*명령어"):
-        reply(token, """🤖 RED BOT 3.0 전체 명령어
+    if text in ("/도움말", "/명령어"):
+        reply(token, """🤖 화이트봇 전체 명령어
 
 📊 마딧수·통계
-*마딧수
-*@닉네임 마딧수 (최근 7일, 실제 멘션)
-*YYMMDD마딧수 (예: *261113마딧수)
-*261101~261125마딧수 (기간 합계)
-*261101~마딧수 (시작일부터 오늘까지)
-*방통계
+/마딧수
+/@닉네임 마딧수 (최근 7일, 실제 멘션)
+/YYMMDD마딧수 (예: /261113마딧수)
+/261101~261125마딧수 (기간 합계)
+/261101~마딧수 (시작일부터 오늘까지)
+/방통계
 
 👥 멤버 호출
-*남초 / *여초
+/남초 / /여초
 /남초추가 @멘션 /남초삭제 @멘션 /남초목록
 /여초추가 @멘션 /여초삭제 @멘션 /여초목록
 ※ 남초·여초 명단 수정/조회는 관리자만
@@ -936,10 +936,10 @@ def handle(event):
 /서울 /부산 등 지역명 /지역목록
 
 🍜 메뉴 추천
-*점메추 / *저메추 / *메뉴추천
+/점메추 / /저메추 / /메뉴추천
 
 🔮 운세
-*오늘운세 / *행운숫자
+/오늘운세 / /행운숫자
 
 💬 화이트봇과 대화
 !오늘 뭐 먹을까?
@@ -948,11 +948,11 @@ def handle(event):
 🌤️ 날씨·날짜·시간
 !내일 서울 날씨 / !오늘 날짜 / !지금 몇 시
 
-📖 *도움말 / *명령어""")
+📖 /도움말 / /명령어""")
         return
-    if text in ("*오늘운세","*행운숫자"):
+    if text in ("/오늘운세","/행운숫자"):
         fortune, lucky = daily_fortune(group,user,day)
-        if text == "*오늘운세":
+        if text == "/오늘운세":
             reply(token, f"🔮 {name}님의 오늘의 운세 ({day})\n{fortune}\n🍀 행운의 숫자: {lucky}\n※ 재미로 보는 랜덤 운세야.")
         else:
             reply(token, f"🍀 {name}님의 오늘 행운의 숫자: {lucky}\n※ 재미로 보는 숫자야.")
@@ -999,31 +999,7 @@ def handle(event):
                 lines.append(line)
             reply(token, "\n".join(lines))
         return
-    region_query = re.fullmatch(r"/([가-힣A-Za-z0-9]{2,20})", text)
-    if region_query:
-        region = region_query.group(1)
-        with db() as conn:
-            members = conn.execute(
-                "SELECT member_name FROM region_members WHERE group_id=%s AND region=%s ORDER BY member_name",
-                (group,region)).fetchall()
-        if members:
-            lines = [f"📍 {region} 거주자 명단 ({len(members)}명)"]
-            for i, (member_name,) in enumerate(members, 1):
-                line = f"{i}. {member_name}"
-                if sum(len(x) + 1 for x in lines) + len(line) > 4700:
-                    lines.append("…이하 생략")
-                    break
-                lines.append(line)
-            reply(token, "\n".join(lines))
-            return
-        # Only respond to recognizable geographic names; keep other slash commands intact.
-        if region in WEATHER_CITIES or region in WEATHER_ALIASES or region in (
-            "경기", "경기도", "강원", "강원도", "충북", "충청북도", "충남", "충청남도",
-            "전북", "전라북도", "전남", "전라남도", "경북", "경상북도", "경남", "경상남도",
-            "제주도", "세종시"):
-            reply(token, f"📍 {region} 명단은 아직 비어 있어.")
-            return
-    if text in ("*점메추", "*저메추", "*메뉴추천"):
+    if text in ("/점메추", "/저메추", "/메뉴추천"):
         lunch = (
             "김치찌개", "된장찌개", "제육볶음", "돈가스", "비빔밥", "순두부찌개",
             "국밥", "냉면", "칼국수", "쌀국수", "짜장면", "짬뽕", "볶음밥",
@@ -1037,15 +1013,15 @@ def handle(event):
             "닭볶음탕", "갈비찜", "떡볶이", "순대국", "고등어구이",
             "불고기", "쭈꾸미볶음",
         )
-        if text == "*점메추":
+        if text == "/점메추":
             title, choices = "🍱 오늘의 점심 추천", lunch
-        elif text == "*저메추":
+        elif text == "/저메추":
             title, choices = "🍽️ 오늘의 저녁 추천", dinner
         else:
             title, choices = "🍴 오늘의 메뉴 추천", tuple(dict.fromkeys(lunch + dinner))
         reply(token, f"{title}\n🎯 {secrets.choice(choices)}!\n다시 뽑으려면 {text} 입력해 줘.")
         return
-    if text == "*방통계":
+    if text == "/방통계":
         from datetime import timedelta
         today = datetime.now(KST).date()
         start = (today - timedelta(days=6)).isoformat()
@@ -1075,17 +1051,17 @@ def handle(event):
               f"👥 활동 인원: {week_row[1]:,}명\n"
               f"※ 화이트봇이 수집한 텍스트 메시지 기준. 시간대는 업데이트 이후 기록부터 집계돼.")
         return
-    if re.fullmatch(r"\*\s*@.+\s*마딧수", text):
+    if re.fullmatch(r"/\s*@.+\s/마딧수", text):
         targets = (message.get("mention") or {}).get("mentionees", [])
         if len(targets) != 1 or not targets[0].get("userId"):
-            reply(token, "사용법: *@닉네임 마딧수 (한 명을 실제 LINE 멘션)")
+            reply(token, "사용법: /@닉네임 마딧수 (한 명을 실제 LINE 멘션)")
             return
         reply(token, weekly_member_counts(group, targets[0]["userId"], day))
         return
-    if text == "*마딧수":
+    if text == "/마딧수":
         reply_counts(token, group, counts(group, day))
         return
-    period_match = re.fullmatch(r"\*?(\d{6})\s*~\s*(\d{6})?\s*마딧수", text)
+    period_match = re.fullmatch(r"/?(\d{6})\s*~\s*(\d{6})?\s/마딧수", text)
     if period_match:
         start_raw, end_raw = period_match.groups()
         today = datetime.now(KST).date()
@@ -1097,22 +1073,22 @@ def handle(event):
             if not start_date <= end_date <= today:
                 raise ValueError()
         except ValueError:
-            reply(token, "올바른 기간을 입력해 주세요. 시작일 ≤ 종료일 ≤ 오늘\n예: *261101~261125마딧수 또는 *261101~마딧수")
+            reply(token, "올바른 기간을 입력해 주세요. 시작일 ≤ 종료일 ≤ 오늘\n예: /261101~261125마딧수 또는 /261101~마딧수")
             return
         reply_counts(token, group, counts(group, start_date.isoformat(), end_date.isoformat()))
         return
-    match = re.fullmatch(r"\*(\d{2})(\d{2})(\d{2})마딧수", text)
+    match = re.fullmatch(r"/(\d{2})(\d{2})(\d{2})마딧수", text)
     if match:
         yy, mm, dd = map(int, match.groups())
         try:
             date = datetime(2000+yy, mm, dd, tzinfo=KST).date()
             if date > datetime.now(KST).date(): raise ValueError()
         except ValueError:
-            reply(token, "올바른 과거 날짜를 입력해 주세요. 예: *261111마딧수")
+            reply(token, "올바른 과거 날짜를 입력해 주세요. 예: /261111마딧수")
             return
         reply_counts(token, group, counts(group, date.isoformat()))
         return
-    if text in ("*남초", "*여초"):
+    if text in ("/남초", "/여초"):
         reply_message(token, mention_text(group, text[1:]))
         return
     match = re.fullmatch(r"/(남초|여초)(추가|삭제|목록)(?:\s+.*)?", text)
@@ -1138,6 +1114,31 @@ def handle(event):
                     conn.execute("DELETE FROM mention_members WHERE group_id=%s AND category=%s AND user_id=%s", (group,category,target))
         reply(token, f"{category} 명단 {len(targets)}명 {'등록' if action == '추가' else '삭제'} 처리했어요.")
         return
+
+    region_query = re.fullmatch(r"/([가-힣A-Za-z0-9]{2,20})", text)
+    if region_query:
+        region = region_query.group(1)
+        with db() as conn:
+            members = conn.execute(
+                "SELECT member_name FROM region_members WHERE group_id=%s AND region=%s ORDER BY member_name",
+                (group,region)).fetchall()
+        if members:
+            lines = [f"📍 {region} 거주자 명단 ({len(members)}명)"]
+            for i, (member_name,) in enumerate(members, 1):
+                line = f"{i}. {member_name}"
+                if sum(len(x) + 1 for x in lines) + len(line) > 4700:
+                    lines.append("…이하 생략")
+                    break
+                lines.append(line)
+            reply(token, "\n".join(lines))
+            return
+        # Only respond to recognizable geographic names; keep other slash commands intact.
+        if region in WEATHER_CITIES or region in WEATHER_ALIASES or region in (
+            "경기", "경기도", "강원", "강원도", "충북", "충청북도", "충남", "충청남도",
+            "전북", "전라북도", "전남", "전라남도", "경북", "경상북도", "경남", "경상남도",
+            "제주도", "세종시"):
+            reply(token, f"📍 {region} 명단은 아직 비어 있어.")
+            return
 
 def ensure_db():
     global _ready
