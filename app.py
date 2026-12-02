@@ -13,7 +13,7 @@ logging.basicConfig(level=logging.INFO)
 KST = ZoneInfo("Asia/Seoul")
 SECRET = os.getenv("LINE_CHANNEL_SECRET", "")
 TOKEN = os.getenv("LINE_CHANNEL_ACCESS_TOKEN", "")
-DB = (os.getenv("DATABASE_URL") or os.getenv("REDBOT_DATABASE_URL") or "").strip()
+DB = (os.getenv("DATABASE_URL") or os.getenv("WHITEBOT_DATABASE_URL") or "").strip()
 app.logger.warning("Configuration check: DATABASE_URL_present=%s LINE_SECRET_present=%s LINE_TOKEN_present=%s", bool(DB), bool(os.getenv("LINE_CHANNEL_SECRET")), bool(os.getenv("LINE_CHANNEL_ACCESS_TOKEN")))
 ADMINS = {s.strip() for s in os.getenv("ADMIN_USER_IDS", "").split(",") if s.strip()}
 API = "https://api.line.me/v2/bot"
@@ -336,7 +336,7 @@ def local_answer(question):
     return None
 
 
-CHAT_CALL = re.compile(r"(?:레드봇(?:아|야)?)(?:[\s,，:]+(.*)|[?!！])?", re.DOTALL)
+CHAT_CALL = re.compile(r"(?:화이트봇(?:아|야)?)(?:[\s,，:]+(.*)|[?!！])?", re.DOTALL)
 PRIVATE_TEXT = re.compile(
     r"\d[\d\s().+-]{5,}\d|@|https?://|www\.|[a-z0-9-]+\.(?:com|net|org|kr|io)\b"
     r"|전화번호|계좌|비밀번호|주민번호|주소",
@@ -801,7 +801,7 @@ def weekly_member_counts(group, target, day):
     return "\n".join(lines)
 
 def answer_question(token, group, user, question):
-    app.logger.info("Red Bot chat question received")
+    app.logger.info("White Bot chat question received")
     if not question:
         answer = "사용법은 !저녁 뭐 먹을까?처럼 물어보면 돼."
     else:
@@ -810,10 +810,10 @@ def answer_question(token, group, user, question):
             if answer is None:
                 answer = learned_reply(group, user, question)
         except Exception:
-            app.logger.exception("Red Bot chat answer failed")
+            app.logger.exception("White Bot chat answer failed")
             answer = small_talk_reply(question)
     reply(token, answer)
-    app.logger.info("Red Bot chat reply accepted by LINE")
+    app.logger.info("White Bot chat reply accepted by LINE")
 
 
 def handle(event):
@@ -941,7 +941,7 @@ def handle(event):
 🔮 운세
 *오늘운세 / *행운숫자
 
-💬 레드봇과 대화
+💬 화이트봇과 대화
 !오늘 뭐 먹을까?
 /학습켜기 /학습끄기 /학습삭제 답변 (관리자만)
 
@@ -1073,7 +1073,7 @@ def handle(event):
               f"📆 최근 7일 ({start} ~ {today.isoformat()})\n"
               f"💬 총 메시지: {week_row[0]:,}개\n"
               f"👥 활동 인원: {week_row[1]:,}명\n"
-              f"※ 레드봇이 수집한 텍스트 메시지 기준. 시간대는 업데이트 이후 기록부터 집계돼.")
+              f"※ 화이트봇이 수집한 텍스트 메시지 기준. 시간대는 업데이트 이후 기록부터 집계돼.")
         return
     if re.fullmatch(r"\*\s*@.+\s*마딧수", text):
         targets = (message.get("mention") or {}).get("mentionees", [])
@@ -1139,7 +1139,6 @@ def handle(event):
         reply(token, f"{category} 명단 {len(targets)}명 {'등록' if action == '추가' else '삭제'} 처리했어요.")
         return
 
-@app.before_request
 def ensure_db():
     global _ready
     if request.path != "/callback" or _ready: return
@@ -1151,7 +1150,6 @@ def ensure_db():
 _cleanup_month = None
 _cleanup_lock = Lock()
 
-@app.before_request
 def reset_monthly_chat_history():
     global _cleanup_month
     if request.path != "/callback":
@@ -1186,7 +1184,7 @@ def clean_expired_learning():
 
 @app.get("/")
 def health():
-    return {"status": "ok", "bot": "Red Bot 3.0"}
+    return {"status": "ok", "bot": "White Bot"}
 
 @app.post("/callback")
 def callback():
@@ -1195,6 +1193,8 @@ def callback():
     signature = request.headers.get("X-Line-Signature", "")
     expected = base64.b64encode(hmac.new(SECRET.encode(), raw, hashlib.sha256).digest()).decode()
     if not hmac.compare_digest(signature, expected): abort(400)
+    ensure_db()
+    reset_monthly_chat_history()
     clean_expired_learning()
     for event in (request.get_json(silent=True) or {}).get("events", []):
         try: handle(event)

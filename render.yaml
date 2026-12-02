@@ -1,8 +1,8 @@
 services:
   - type: web
-    name: red-bot-3
+    name: whitebot
     runtime: python
-    plan: starter
+    plan: free
     buildCommand: pip install -r requirements.txt
     startCommand: gunicorn --workers 1 --threads 4 --timeout 45 --bind 0.0.0.0:$PORT app:app
     healthCheckPath: /
