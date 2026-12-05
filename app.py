@@ -916,6 +916,7 @@ def handle(event):
         reply(token, """🤖 화이트봇 전체 명령어
 
 📊 마딧수·통계
+마딧수 조회는 등록된 관리자만 사용할 수 있어요.
 /마딧수
 /@닉네임 마딧수 (최근 7일, 실제 멘션)
 /YYMMDD마딧수 (예: /261113마딧수)
@@ -1051,7 +1052,10 @@ def handle(event):
               f"👥 활동 인원: {week_row[1]:,}명\n"
               f"※ 화이트봇이 수집한 텍스트 메시지 기준. 시간대는 업데이트 이후 기록부터 집계돼.")
         return
-    if re.fullmatch(r"/\s*@.+\s/마딧수", text):
+    if re.fullmatch(r"/\s*@.+\s*/?마딧수", text):
+        if not is_admin:
+            reply(token, "⛔ 마딧수는 등록된 관리자만 조회할 수 있어요.")
+            return
         targets = (message.get("mention") or {}).get("mentionees", [])
         if len(targets) != 1 or not targets[0].get("userId"):
             reply(token, "사용법: /@닉네임 마딧수 (한 명을 실제 LINE 멘션)")
@@ -1059,10 +1063,16 @@ def handle(event):
         reply(token, weekly_member_counts(group, targets[0]["userId"], day))
         return
     if text == "/마딧수":
+        if not is_admin:
+            reply(token, "⛔ 마딧수는 등록된 관리자만 조회할 수 있어요.")
+            return
         reply_counts(token, group, counts(group, day))
         return
-    period_match = re.fullmatch(r"/?(\d{6})\s*~\s*(\d{6})?\s/마딧수", text)
+    period_match = re.fullmatch(r"/?(\d{6})\s*~\s*(\d{6})?\s*/?마딧수", text)
     if period_match:
+        if not is_admin:
+            reply(token, "⛔ 마딧수는 등록된 관리자만 조회할 수 있어요.")
+            return
         start_raw, end_raw = period_match.groups()
         today = datetime.now(KST).date()
         def parse_day(raw):
@@ -1079,6 +1089,9 @@ def handle(event):
         return
     match = re.fullmatch(r"/(\d{2})(\d{2})(\d{2})마딧수", text)
     if match:
+        if not is_admin:
+            reply(token, "⛔ 마딧수는 등록된 관리자만 조회할 수 있어요.")
+            return
         yy, mm, dd = map(int, match.groups())
         try:
             date = datetime(2000+yy, mm, dd, tzinfo=KST).date()
