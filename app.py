@@ -175,12 +175,44 @@ def mention_text(group, category):
     return {"type": "textV2", "text": text, "substitution": substitution}
 
 def reply_message(token, message):
-    r = requests.post(API + "/message/reply",
-        json={"replyToken": token, "messages": [message]},
-        headers=headers(), timeout=12)
-    if not r.ok:
+    skipped = 0
+    while True:
+        outgoing = message
+        if skipped:
+            if message["substitution"]:
+                outgoing = {**message, "text": message["text"].rstrip()
+                            + f"\n(현재 방에서 찾을 수 없는 멤버 {skipped}명 제외)"}
+            else:
+                outgoing = {"type": "text", "text": "현재 방에서 호출할 수 있는 멤버가 없어요."}
+
+        r = requests.post(API + "/message/reply",
+            json={"replyToken": token, "messages": [outgoing]},
+            headers=headers(), timeout=12)
+        if r.ok:
+            return
+
+        if r.status_code == 400 and outgoing["type"] == "textV2":
+            try:
+                details = r.json().get("details", [])
+            except ValueError:
+                details = []
+            missing = set()
+            for detail in details:
+                if detail.get("message") != "The mentioned user is not found in the group.":
+                    continue
+                match = re.search(r'substitution\["([a-zA-Z0-9_]+)"\]\.mentionee$', detail.get("property", ""))
+                if match and match[1] in message["substitution"]:
+                    missing.add(match[1])
+            if missing:
+                for key in missing:
+                    del message["substitution"][key]
+                    message["text"] = message["text"].replace("{" + key + "} ", "")
+                skipped += len(missing)
+                continue
+
         app.logger.warning("LINE reply status %s: %s", r.status_code, r.text[:500])
-    r.raise_for_status()
+        r.raise_for_status()
+
 
 
 WEATHER_CITIES = {
