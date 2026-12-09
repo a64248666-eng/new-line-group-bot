@@ -1,6 +1,7 @@
 import os, re, hmac, hashlib, base64, logging, secrets
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from time import monotonic
 from zoneinfo import ZoneInfo
 from threading import Lock
 import requests, psycopg
@@ -157,23 +158,28 @@ def reply_counts(token, group, pages):
 def utf16len(s):
     return len(s.encode("utf-16-le")) // 2
 
-def absent_mention_member(group, user):
+@lru_cache(maxsize=2048)
+def mention_member_absent_for_window(group, user, window):
+    response = requests.get(f"{API}/group/{group}/member/{user}", headers=headers(), timeout=2)
+    if response.status_code == 404:
+        return True
+    response.raise_for_status()
+    return False
+
+
+def absent_mention_member(group, user, window):
     try:
-        response = requests.get(f"{API}/group/{group}/member/{user}", headers=headers(), timeout=3)
-        return response.status_code == 404
+        return mention_member_absent_for_window(group, user, window)
     except requests.RequestException:
         return False
 
 
-def mention_text(group, category):
-    with db() as conn:
-        ids = [r[0] for r in conn.execute(
-            "SELECT user_id FROM mention_members WHERE group_id=%s AND category=%s ORDER BY user_id",
-            (group, category))]
+def mention_text(group, category, ids):
     if not ids:
         return {"type": "text", "text": f"{category} 명단이 비어 있습니다."}
-    with ThreadPoolExecutor(max_workers=10) as pool:
-        absent = list(pool.map(lambda user: absent_mention_member(group, user), ids[:20]))
+    window = int(monotonic() // 15)
+    with ThreadPoolExecutor(max_workers=min(20, len(ids))) as pool:
+        absent = list(pool.map(lambda user: absent_mention_member(group, user, window), ids[:20]))
     candidates = [user for user, missing in zip(ids[:20], absent) if not missing]
     if not candidates:
         return {"type": "text", "text": f"{category} 명단에서 현재 방에 호출할 수 있는 멤버가 없어요."}
@@ -904,6 +910,14 @@ def handle(event):
         conn.execute("""INSERT INTO message_events(event_id,group_id,user_id,display_name,message_date,message_hour)
             VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""", (eid,group,user,name,day,datetime.now(KST).hour))
         learn_from_message(conn, group, user, message, text)
+        if text in ("/남초", "/여초"):
+            category = text[1:]
+            mention_ids = [row[0] for row in conn.execute(
+                "SELECT user_id FROM mention_members WHERE group_id=%s AND category=%s ORDER BY user_id",
+                (group, category))]
+    if text in ("/남초", "/여초"):
+        reply_message(token, group, mention_text(group, category, mention_ids))
+        return
     if text.startswith("!"):
         answer_question(token, group, user, text[1:].strip())
         return
@@ -1153,9 +1167,6 @@ def handle(event):
             reply(token, "올바른 과거 날짜를 입력해 주세요. 예: /261111마딧수")
             return
         reply_counts(token, group, counts(group, date.isoformat()))
-        return
-    if text in ("/남초", "/여초"):
-        reply_message(token, group, mention_text(group, text[1:]))
         return
     match = re.fullmatch(r"/(남초|여초)(추가|삭제|목록)(?:\s+.*)?", text)
     if match:
