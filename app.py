@@ -1,4 +1,5 @@
 import os, re, hmac, hashlib, base64, logging, secrets
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from threading import Lock
@@ -156,6 +157,14 @@ def reply_counts(token, group, pages):
 def utf16len(s):
     return len(s.encode("utf-16-le")) // 2
 
+def absent_mention_member(group, user):
+    try:
+        response = requests.get(f"{API}/group/{group}/member/{user}", headers=headers(), timeout=3)
+        return response.status_code == 404
+    except requests.RequestException:
+        return False
+
+
 def mention_text(group, category):
     with db() as conn:
         ids = [r[0] for r in conn.execute(
@@ -163,18 +172,27 @@ def mention_text(group, category):
             (group, category))]
     if not ids:
         return {"type": "text", "text": f"{category} 명단이 비어 있습니다."}
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        absent = list(pool.map(lambda user: absent_mention_member(group, user), ids[:20]))
+    candidates = [user for user, missing in zip(ids[:20], absent) if not missing]
+    skipped = sum(absent)
+    if not candidates:
+        return {"type": "text", "text": f"{category} 명단에서 현재 방에 호출할 수 있는 멤버가 없어요."}
     # Outgoing mentions require textV2 substitution, not webhook-style mention offsets.
     text = f"📢 {category} 호출!\n"
     substitution = {}
-    for i, uid in enumerate(ids[:20]):
+    for i, uid in enumerate(candidates):
         key = f"member{i}"
         text += "{" + key + "} "
         substitution[key] = {"type": "mention", "mentionee": {"type": "user", "userId": uid}}
+    if skipped:
+        text += f"\n(현재 방에서 찾을 수 없는 멤버 {skipped}명 제외)"
     if len(ids) > 20:
-        text += f"\n(20명까지 호출, 나머지 {len(ids)-20}명 제외)"
+        text += f"\n(첫 20명 확인, 나머지 {len(ids)-20}명 제외)"
     return {"type": "textV2", "text": text, "substitution": substitution}
 
-def reply_message(token, message):
+def reply_message(token, group, message):
+    destination = {"replyToken": token}
     skipped = 0
     while True:
         outgoing = message
@@ -185,17 +203,27 @@ def reply_message(token, message):
             else:
                 outgoing = {"type": "text", "text": "현재 방에서 호출할 수 있는 멤버가 없어요."}
 
-        r = requests.post(API + "/message/reply",
-            json={"replyToken": token, "messages": [outgoing]},
+        endpoint = "/message/push" if "to" in destination else "/message/reply"
+        r = requests.post(API + endpoint,
+            json={**destination, "messages": [outgoing]},
             headers=headers(), timeout=12)
         if r.ok:
+            app.logger.info("Group mention accepted by LINE via %s", endpoint)
             return
 
-        if r.status_code == 400 and outgoing["type"] == "textV2":
+        if r.status_code == 400:
             try:
-                details = r.json().get("details", [])
+                body = r.json()
             except ValueError:
-                details = []
+                body = {}
+            if endpoint == "/message/reply" and body.get("message") == "Invalid reply token":
+                destination = {"to": group}
+                continue
+        else:
+            body = {}
+
+        if outgoing["type"] == "textV2":
+            details = body.get("details", [])
             missing = set()
             for detail in details:
                 if detail.get("message") != "The mentioned user is not found in the group.":
@@ -208,6 +236,7 @@ def reply_message(token, message):
                     del message["substitution"][key]
                     message["text"] = message["text"].replace("{" + key + "} ", "")
                 skipped += len(missing)
+                destination = {"to": group}
                 continue
 
         app.logger.warning("LINE reply status %s: %s", r.status_code, r.text[:500])
@@ -1158,7 +1187,7 @@ def handle(event):
         reply_counts(token, group, counts(group, date.isoformat()))
         return
     if text in ("*남초", "*여초"):
-        reply_message(token, mention_text(group, text[1:]))
+        reply_message(token, group, mention_text(group, text[1:]))
         return
     match = re.fullmatch(r"/(남초|여초)(추가|삭제|목록)(?:\s+.*)?", text)
     if match:
